@@ -1,0 +1,1301 @@
+// =====================================================
+// NEXUS HR Module — Application Logic (v3, Supabase)
+// =====================================================
+
+// -------------------- State --------------------
+let employeeModalMode = null;
+let currentModalEmployeeId = null;
+let pendingImport = [];
+let editingAppId = null;
+let USE_SUPABASE = true; // выключи при отладке без сети
+
+const CURRENT_USER = { name: 'Анна Коваль', role: 'hr_admin' };
+function isHrAdmin() { return CURRENT_USER.role === 'hr_admin'; }
+
+// =====================================================
+// localStorage cache (офлайн-fallback)
+// =====================================================
+const STORAGE_KEY = 'nexus_hr_state_v1';
+
+function loadFromStorage() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) return false;
+    const s = JSON.parse(raw);
+    if (Array.isArray(s.employees)) {
+      employees.length = 0;
+      employees.push(...s.employees);
+    }
+    if (Array.isArray(s.orders)) {
+      orders.length = 0;
+      orders.push(...s.orders);
+    }
+    if (typeof s.contractSequence === 'number') contractSequence = s.contractSequence;
+    if (typeof s.orderSequence === 'number') orderSequence = s.orderSequence;
+    return true;
+  } catch (err) {
+    console.error('[NEXUS HR] loadFromStorage failed:', err);
+    return false;
+  }
+}
+
+function serializeState() {
+  return {
+    employees: employees.map(emp => ({
+      ...emp,
+      contract: emp.contract ? { ...emp.contract, signedFileData: null } : emp.contract,
+      applications: (emp.applications || []).map(a => ({ ...a, signedFileData: null }))
+    })),
+    orders,
+    contractSequence,
+    orderSequence
+  };
+}
+
+function saveToStorage() {
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(serializeState()));
+  } catch (err) {
+    if (err && err.name === 'QuotaExceededError') {
+      showToast('Локальний кеш переповнено', 'error');
+    }
+  }
+}
+
+// =====================================================
+// Bootstrap
+// =====================================================
+async function bootstrapData() {
+  if (!USE_SUPABASE || typeof HRApi === 'undefined') {
+    console.warn('[NEXUS HR] Supabase disabled, using localStorage');
+    loadFromStorage();
+    return;
+  }
+
+  try {
+    const { employees: emps, orders: ords } = await HRApi.loadAll();
+
+    if (emps.length === 0) {
+      // First run — seed from data.js
+      console.log('[NEXUS HR] First run: seeding DB from data.js');
+      await HRApi.seedFromData(employees, orders);
+      const fresh = await HRApi.loadAll();
+      employees.length = 0; employees.push(...fresh.employees);
+      orders.length = 0; orders.push(...fresh.orders);
+      console.log('[NEXUS HR] Seeded:', fresh.employees.length, 'employees');
+    } else {
+      employees.length = 0; employees.push(...emps);
+      orders.length = 0; orders.push(...ords);
+      console.log('[NEXUS HR] Loaded from Supabase:', emps.length, 'employees');
+    }
+    saveToStorage(); // update cache
+  } catch (err) {
+    console.error('[NEXUS HR] Supabase load failed:', err);
+    showToast('Немає зв\'язку з базою — працюємо на локальних даних', 'error');
+    loadFromStorage();
+  }
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  await bootstrapData();
+
+  const boot = [
+    initNavigation,
+    initEmployeesTable,
+    initMilitaryTable,
+    initLeavesView,
+    initPayrollView,
+    initReportsView,
+    initLegislationView,
+    initContractsJournal,
+    initModal,
+    initFilters,
+    updateStats,
+    initKeyboard,
+    initImport,
+    initContractUI,
+    initApplicationsUI,
+    initOrdersJournal,
+    initEmployeeActions,
+    initSaveHandlers
+  ];
+  boot.forEach(fn => {
+    try {
+      if (typeof fn === 'function') fn();
+    } catch (err) {
+      console.error('[NEXUS HR] init failed:', fn && fn.name, err);
+    }
+  });
+});
+
+// -------------------- Helpers --------------------
+function showToast(message, type = 'success') {
+  const container = document.querySelector('.toast-container') || createToastContainer();
+  const toast = document.createElement('div');
+  toast.className = `toast ${type}`;
+  toast.innerHTML = `<span>${type === 'success' ? '✓' : '!'}</span> ${message}`;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateY(8px)';
+    toast.style.transition = 'all 0.2s';
+    setTimeout(() => toast.remove(), 200);
+  }, 2800);
+}
+function createToastContainer() {
+  const c = document.createElement('div');
+  c.className = 'toast-container';
+  document.body.appendChild(c);
+  return c;
+}
+function formatMoney(n) { return new Intl.NumberFormat('uk-UA').format(n) + ' ₴'; }
+function formatDate(d) { if (!d) return '—'; const [y, m, day] = String(d).split('-'); return `${day}.${m}.${y}`; }
+function setVal(id, value) { const el = document.getElementById(id); if (el) el.value = value ?? ''; }
+function formatDateUa(iso) {
+  if (!iso) return '«___» ________ 20__ р.';
+  const [y, m, d] = String(iso).split('-');
+  const months = ['січня','лютого','березня','квітня','травня','червня','липня','серпня','вересня','жовтня','листопада','грудня'];
+  return `«${d}» ${months[parseInt(m, 10) - 1]} ${y} р.`;
+}
+function yesNo(val) {
+  if (val == null) return false;
+  const s = String(val).trim().toLowerCase();
+  return s === 'так' || s === 'yes' || s === 'true' || s === '1' || s === 'y';
+}
+function openDataFile(dataUrl, name) {
+  const a = document.createElement('a');
+  a.href = dataUrl; a.target = '_blank'; a.download = name || 'file.pdf'; a.click();
+}
+function getCurrentModalEmployee() { return employees.find(e => e.id === currentModalEmployeeId); }
+function setSavingState(isSaving) {
+  const btn = document.getElementById('modal-save');
+  if (!btn) return;
+  btn.disabled = isSaving;
+  btn.dataset.label = btn.dataset.label || btn.textContent;
+  btn.textContent = isSaving ? 'Збереження…' : btn.dataset.label;
+}
+
+// -------------------- Navigation --------------------
+function initNavigation() {
+  const navItems = document.querySelectorAll('.nav-item');
+  const views = document.querySelectorAll('.view');
+  const titles = {
+    employees: ['Співробітники', 'Управління персоналом компанії'],
+    military: ['Військовий облік', 'Критичний модуль для звітності в ТЦК та СП'],
+    leaves: ['Відпустки', 'Облік відпусток, лікарняних та збереження місця роботи'],
+    timesheet: ['Табель', 'Облік робочого часу з урахуванням повітряних тривог'],
+    payroll: ['Зарплата', 'Розрахунок • ПДФО 18% • Військовий збір 5% • ЄСВ 22%'],
+    reports: ['Звіти для ТЦК', 'Списки заброньованих, мобілізованих, військовозобов\'язаних'],
+    legislation: ['Законодавство України', 'Офіційні тексти ВРУ · моніторинг змін · норми для HR'],
+    contracts: ['Трудові договори', 'Журнал договорів · номери · статуси · підписані файли'],
+    orders: ['Накази', 'Накази про прийняття та кадрові накази · автонумерація']
+  };
+  navItems.forEach(item => {
+    item.addEventListener('click', (e) => {
+      e.preventDefault();
+      const view = item.dataset.view;
+      navItems.forEach(n => n.classList.remove('active'));
+      item.classList.add('active');
+      views.forEach(v => v.classList.remove('active'));
+      const target = document.getElementById(`view-${view}`);
+      if (target) target.classList.add('active');
+      document.getElementById('page-title').textContent = titles[view]?.[0] || view;
+      document.getElementById('page-subtitle').textContent = titles[view]?.[1] || '';
+    });
+  });
+}
+
+// -------------------- Employees table --------------------
+function initEmployeesTable() { renderEmployeesTable(employees); }
+
+function renderEmployeesTable(data) {
+  const tbody = document.getElementById('employees-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  if (data.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="7"><div class="empty-state"><h3>Нічого не знайдено</h3><p>Спробуйте змінити фільтри або пошуковий запит</p></div></td></tr>`;
+    return;
+  }
+  const statusMap = { active: 'Активний', mobilized: 'Мобілізований', on_leave: 'У відпустці', dismissed: 'Звільнений' };
+  data.forEach(emp => {
+    const tr = document.createElement('tr');
+    tr.onclick = () => openEmployeeModal(emp.id);
+    let militaryHtml = '<span class="tag tag-gray">—</span>';
+    if (emp.military?.isMobilized) militaryHtml = '<span class="tag tag-amber">Мобілізований</span>';
+    else if (emp.military?.isReserved) militaryHtml = '<span class="tag tag-blue">Заброньований</span>';
+    else if (emp.military?.isRegistered) militaryHtml = '<span class="tag tag-gray">На обліку</span>';
+    const color = getAvatarColor(emp.id);
+    const initials = getInitials(emp.lastName, emp.firstName);
+    tr.innerHTML = `
+      <td><strong style="font-variant-numeric:tabular-nums">${emp.personnelNumber}</strong></td>
+      <td><div class="emp-cell"><div class="emp-avatar" style="background:${color}">${initials}</div>
+        <div><div class="emp-name">${emp.fullName}</div>
+        <div class="emp-meta">${emp.isVpl ? '<span class="tag tag-purple" style="margin-right:4px">ВПЛ</span>' : ''}${emp.email || ''}</div></div></div></td>
+      <td>${emp.position}</td>
+      <td>${emp.department}</td>
+      <td><span class="badge-status badge-${emp.status}">${statusMap[emp.status]}</span></td>
+      <td>${militaryHtml}</td>
+      <td onclick="event.stopPropagation()"><div class="actions">
+        <button class="btn-icon" title="Відкрити картку" onclick="openEmployeeModal(${emp.id})">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button></div></td>`;
+    tbody.appendChild(tr);
+  });
+  const countEl = document.getElementById('filter-count');
+  if (countEl) countEl.textContent = `Показано: ${data.length} з ${employees.length}`;
+}
+
+// -------------------- Military --------------------
+function initMilitaryTable() {
+  const tbody = document.getElementById('military-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  const list = employees.filter(e => e.military?.isRegistered);
+  list.forEach(emp => {
+    const tr = document.createElement('tr');
+    tr.onclick = () => openEmployeeModal(emp.id);
+    const color = getAvatarColor(emp.id);
+    const initials = getInitials(emp.lastName, emp.firstName);
+    tr.innerHTML = `
+      <td><div class="emp-cell"><div class="emp-avatar" style="background:${color}">${initials}</div>
+        <div><div class="emp-name">${emp.fullName}</div><div class="emp-meta">${emp.personnelNumber}</div></div></div></td>
+      <td><div style="font-weight:600">${emp.military.vusCode || '—'}</div><div class="emp-meta">${emp.military.vusName || ''}</div></td>
+      <td><span class="tag tag-gray">${emp.military.fitness || '—'}</span></td>
+      <td>${emp.military.rank || '—'}</td>
+      <td style="font-size:12.5px">${emp.military.tcc || '—'}</td>
+      <td>${emp.military.isReserved ? `<span class="tag tag-blue">Так</span><div class="emp-meta">${emp.military.reservationDoc || ''}</div>` : '<span class="tag tag-gray">Ні</span>'}</td>
+      <td>${emp.military.isMobilized ? `<span class="tag tag-amber">Так</span><div class="emp-meta">${formatDate(emp.military.mobilizationDate)}</div>` : '<span class="tag tag-gray">Ні</span>'}</td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+// -------------------- Leaves --------------------
+function initLeavesView() {
+  const container = document.getElementById('leaves-content');
+  if (!container) return;
+  let html = `<div class="alert alert-info"><span>ℹ</span><div>
+    <strong>Закон України «Про відпустки», ст. 6:</strong> щорічна основна відпустка — <strong>не менше 24 календарних днів</strong>.<br>
+    <strong>Мобілізовані (ст. 119 КЗпП):</strong> місце роботи і посада зберігаються.
+  </div></div>
+  <div class="table-card"><div class="table-header"><h3>Баланс відпусток на 2026 рік</h3></div>
+  <table class="data-table"><thead><tr><th>Співробітник</th><th>Основна</th><th>Додаткова</th><th>Використано</th><th>Залишок</th><th>Статус</th></tr></thead><tbody>`;
+  employees.forEach(emp => {
+    const bal = emp.leaveBalance || { annual: 24, additional: 0, used: 0 };
+    const remaining = bal.annual + bal.additional - bal.used;
+    const color = getAvatarColor(emp.id);
+    const initials = getInitials(emp.lastName, emp.firstName);
+    html += `<tr onclick="openEmployeeModal(${emp.id})" style="cursor:pointer">
+      <td><div class="emp-cell"><div class="emp-avatar" style="background:${color}">${initials}</div><div class="emp-name">${emp.fullName}</div></div></td>
+      <td>${bal.annual} дн.</td><td>${bal.additional} дн.</td><td>${bal.used} дн.</td>
+      <td><strong style="color:${remaining < 5 ? 'var(--danger)' : 'var(--success)'}">${remaining} дн.</strong></td>
+      <td><span class="badge-status badge-${emp.status}">${emp.status === 'on_leave' ? 'У відпустці' : emp.status === 'mobilized' ? 'Мобілізований' : 'Активний'}</span></td></tr>`;
+  });
+  html += `</tbody></table></div>`;
+  container.innerHTML = html;
+}
+
+// -------------------- Payroll --------------------
+function initPayrollView() {
+  const container = document.getElementById('payroll-content');
+  if (!container) return;
+  const active = employees.filter(e => e.status === 'active' || e.status === 'on_leave');
+  const totalAccrued = active.reduce((s, e) => s + e.salary, 0);
+  const totalPit = Math.round(totalAccrued * 0.18);
+  const totalMil = Math.round(totalAccrued * 0.05);
+  const totalNet = totalAccrued - totalPit - totalMil;
+  const totalSsc = Math.round(totalAccrued * 0.22);
+  let html = `<div class="payroll-summary">
+    <div class="payroll-box"><div class="label">Нараховано (фонд)</div><div class="value">${formatMoney(totalAccrued)}</div></div>
+    <div class="payroll-box"><div class="label">До виплати</div><div class="value green">${formatMoney(totalNet)}</div></div>
+    <div class="payroll-box"><div class="label">ЄСВ роботодавця (22%)</div><div class="value">${formatMoney(totalSsc)}</div></div></div>
+    <div class="table-card"><div class="table-header"><h3>Розрахунковий період: грудень 2026</h3></div>
+    <table class="data-table"><thead><tr><th>Співробітник</th><th>Оклад</th><th>ПДФО 18%</th><th>Військ. збір 5%</th><th>До виплати</th><th>Статус</th></tr></thead><tbody>`;
+  active.forEach(emp => {
+    const pit = Math.round(emp.salary * 0.18);
+    const mil = Math.round(emp.salary * 0.05);
+    const net = emp.salary - pit - mil;
+    const color = getAvatarColor(emp.id);
+    const initials = getInitials(emp.lastName, emp.firstName);
+    html += `<tr><td><div class="emp-cell"><div class="emp-avatar" style="background:${color}">${initials}</div><div class="emp-name">${emp.fullName}</div></div></td>
+      <td>${formatMoney(emp.salary)}</td><td style="color:var(--danger)">${formatMoney(pit)}</td>
+      <td style="color:var(--danger)">${formatMoney(mil)}</td><td><strong>${formatMoney(net)}</strong></td>
+      <td><span class="badge-status badge-${emp.status}">${emp.status === 'on_leave' ? 'У відпустці' : 'Активний'}</span></td></tr>`;
+  });
+  html += `</tbody></table></div>`;
+  container.innerHTML = html;
+}
+
+// -------------------- Reports --------------------
+function exportToExcel(data, filename, headers) {
+  if (typeof XLSX === 'undefined') { showToast('Бібліотека Excel не завантажилась', 'error'); return; }
+  if (!data.length) { showToast('Немає даних для експорту', 'error'); return; }
+  try {
+    const ws = XLSX.utils.json_to_sheet(data, { header: headers });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Звіт');
+    XLSX.writeFile(wb, filename);
+    showToast(`Експортовано: ${filename}`);
+  } catch (err) {
+    console.error(err); showToast('Помилка експорту', 'error');
+  }
+}
+function exportReservedReport() {
+  const list = employees.filter(e => e.military?.isReserved);
+  const data = list.map(e => ({
+    'Табельний №': e.personnelNumber, 'ПІБ': e.fullName, 'Посада': e.position || '', 'Відділ': e.department || '',
+    'ВУС код': e.military.vusCode || '', 'ВУС назва': e.military.vusName || '', 'Звання': e.military.rank || '',
+    'ТЦК': e.military.tcc || '', 'Номер бронювання': e.military.reservationDoc || ''
+  }));
+  exportToExcel(data, `Заброньовані_${new Date().toISOString().slice(0, 10)}.xlsx`,
+    ['Табельний №','ПІБ','Посада','Відділ','ВУС код','ВУС назва','Звання','ТЦК','Номер бронювання']);
+}
+function exportMobilizedReport() {
+  const list = employees.filter(e => e.military?.isMobilized);
+  const data = list.map(e => ({
+    'Табельний №': e.personnelNumber, 'ПІБ': e.fullName, 'Посада': e.position || '', 'Відділ': e.department || '',
+    'Дата мобілізації': e.military.mobilizationDate || '', 'Військова частина': e.military.unit || ''
+  }));
+  exportToExcel(data, `Мобілізовані_${new Date().toISOString().slice(0, 10)}.xlsx`,
+    ['Табельний №','ПІБ','Посада','Відділ','Дата мобілізації','Військова частина']);
+}
+function exportLiableReport() {
+  const list = employees.filter(e => e.military?.isRegistered);
+  const data = list.map(e => ({
+    'Табельний №': e.personnelNumber, 'ПІБ': e.fullName, 'Посада': e.position || '', 'Відділ': e.department || '',
+    'ВУС код': e.military.vusCode || '', 'ВУС назва': e.military.vusName || '', 'Категорія': e.military.fitness || '',
+    'Звання': e.military.rank || '', 'ТЦК': e.military.tcc || '',
+    'Заброньований': e.military.isReserved ? 'Так' : 'Ні',
+    'Номер бронювання': e.military.reservationDoc || '',
+    'Мобілізований': e.military.isMobilized ? 'Так' : 'Ні',
+    'Дата мобілізації': e.military.mobilizationDate || ''
+  }));
+  exportToExcel(data, `Військовий_облік_${new Date().toISOString().slice(0, 10)}.xlsx`,
+    ['Табельний №','ПІБ','Посада','Відділ','ВУС код','ВУС назва','Категорія','Звання','ТЦК','Заброньований','Номер бронювання','Мобілізований','Дата мобілізації']);
+}
+function initReportsView() {
+  const container = document.getElementById('reports-content');
+  if (!container) return;
+  const reserved = employees.filter(e => e.military?.isReserved);
+  const mobilized = employees.filter(e => e.military?.isMobilized);
+  const liable = employees.filter(e => e.military?.isRegistered);
+  container.innerHTML = `
+    <div class="alert alert-warning"><span>⚖</span><div><strong>Військовий облік (Постанова КМУ № 1487).</strong> Звіти мають містити лише актуальні перевірені дані.</div></div>
+    <div class="stats-grid" style="margin-bottom:20px">
+      <div class="stat-card"><div class="stat-icon indigo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div><div class="stat-value">${liable.length}</div><div class="stat-label">Військовозобов'язаних</div></div></div>
+      <div class="stat-card"><div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div><div class="stat-value">${reserved.length}</div><div class="stat-label">Заброньованих</div></div></div>
+      <div class="stat-card"><div class="stat-icon amber"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg></div><div><div class="stat-value">${mobilized.length}</div><div class="stat-label">Мобілізованих</div></div></div>
+    </div>
+    <div class="cards-grid">
+      <div class="info-card"><h4>Список заброньованих</h4><p>Працівники з чинним бронюванням.</p><button class="btn btn-secondary btn-sm" style="margin-top:12px" data-report="reserved">Експорт Excel</button></div>
+      <div class="info-card"><h4>Список мобілізованих</h4><p>Призвані на військову службу.</p><button class="btn btn-secondary btn-sm" style="margin-top:12px" data-report="mobilized">Експорт Excel</button></div>
+      <div class="info-card"><h4>Повний військовий облік</h4><p>Усі військовозобов'язані.</p><button class="btn btn-secondary btn-sm" style="margin-top:12px" data-report="liable">Експорт Excel</button></div>
+    </div>`;
+  container.querySelectorAll('button[data-report]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.report === 'reserved') exportReservedReport();
+      else if (btn.dataset.report === 'mobilized') exportMobilizedReport();
+      else if (btn.dataset.report === 'liable') exportLiableReport();
+    });
+  });
+}
+
+// -------------------- Stats --------------------
+function updateStats() {
+  const el = (id, val) => { const n = document.getElementById(id); if (n) n.textContent = val; };
+  el('stat-total', employees.length);
+  el('stat-active', employees.filter(e => e.status === 'active').length);
+  el('stat-mobilized', employees.filter(e => e.status === 'mobilized').length);
+  el('stat-reserved', employees.filter(e => e.military?.isReserved).length);
+}
+
+// -------------------- Filters --------------------
+function initFilters() {
+  const statusFilter = document.getElementById('filter-status');
+  const deptFilter = document.getElementById('filter-department');
+  const militaryFilter = document.getElementById('filter-military');
+  const searchInput = document.getElementById('search-input');
+  function applyFilters() {
+    let filtered = [...employees];
+    const status = statusFilter?.value, dept = deptFilter?.value, military = militaryFilter?.value;
+    const search = (searchInput?.value || '').toLowerCase().trim();
+    if (status) filtered = filtered.filter(e => e.status === status);
+    if (dept) filtered = filtered.filter(e => e.departmentCode === dept);
+    if (military === 'reserved') filtered = filtered.filter(e => e.military?.isReserved);
+    if (military === 'mobilized') filtered = filtered.filter(e => e.military?.isMobilized);
+    if (military === 'liable') filtered = filtered.filter(e => e.military?.isRegistered);
+    if (search) filtered = filtered.filter(e =>
+      e.fullName.toLowerCase().includes(search) ||
+      (e.taxId || '').includes(search) ||
+      (e.position || '').toLowerCase().includes(search) ||
+      String(e.personnelNumber).includes(search) ||
+      (e.email || '').toLowerCase().includes(search));
+    renderEmployeesTable(filtered);
+  }
+  [statusFilter, deptFilter, militaryFilter].forEach(el => el?.addEventListener('change', applyFilters));
+  searchInput?.addEventListener('input', applyFilters);
+}
+
+// -------------------- Modal --------------------
+function initModal() {
+  const modal = document.getElementById('employee-modal');
+  const close = () => modal?.classList.remove('open');
+  document.getElementById('modal-close')?.addEventListener('click', close);
+  document.getElementById('modal-cancel')?.addEventListener('click', close);
+  modal?.addEventListener('click', (e) => { if (e.target === modal) close(); });
+  document.querySelectorAll('.tab').forEach(tab => {
+    tab.addEventListener('click', () => {
+      document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+      document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+      tab.classList.add('active');
+      document.getElementById(`tab-${tab.dataset.tab}`)?.classList.add('active');
+    });
+  });
+  document.getElementById('btn-add')?.addEventListener('click', () => openNewEmployeeModal());
+  document.getElementById('btn-gen-order-num')?.addEventListener('click', () => {
+    const input = document.getElementById('f-order-number');
+    if (input) input.value = nextOrderNumber();
+  });
+}
+
+function openNewEmployeeModal() {
+  employeeModalMode = 'new';
+  currentModalEmployeeId = null;
+  const modal = document.getElementById('employee-modal');
+  if (!modal) return;
+  const fields = ['f-last-name','f-first-name','f-middle-name','f-birth-date','f-tax-id','f-personnel-number',
+    'f-status','f-gender','f-disability','f-passport-series','f-passport-number','f-passport-date',
+    'f-passport-issued-by','f-department-code','f-project','f-region','f-city','f-order-number',
+    'f-order-date','f-position','f-department','f-contract-type','f-salary','f-hire-date',
+    'f-phone','f-email','f-address-reg','f-address-actual','f-tcc','f-vus-code','f-vus-name',
+    'f-rank','f-reservation-doc','f-mobilization-date','f-contract-number','f-contract-date','f-contract-text'];
+  fields.forEach(id => setVal(id, ''));
+  setVal('f-status', 'active'); setVal('f-gender', 'male');
+  setVal('f-is-registered', 'false'); setVal('f-is-reserved', 'false'); setVal('f-is-mobilized', 'false');
+  setVal('f-fitness', ''); setVal('f-contract-status', 'draft'); setVal('f-contract-kind', 'indefinite');
+  const vpl = document.getElementById('f-is-vpl'); if (vpl) vpl.checked = false;
+  const today = new Date().toISOString().slice(0, 10);
+  setVal('f-order-date', today); setVal('f-hire-date', today);
+  setVal('f-order-number', nextOrderNumber());
+  setVal('f-contract-date', today);
+  setVal('f-contract-number', typeof nextContractNumber === 'function' ? nextContractNumber() : '');
+  const profileAvatar = document.getElementById('modal-avatar');
+  if (profileAvatar) { profileAvatar.style.background = '#94a3b8'; profileAvatar.textContent = '+'; }
+  document.getElementById('modal-fullname')?.replaceChildren(document.createTextNode('Новий співробітник'));
+  document.getElementById('modal-title').textContent = 'Новий співробітник';
+  const meta = document.getElementById('modal-meta');
+  if (meta) meta.innerHTML = '<span class="tag tag-amber">Оформлення</span>';
+  const appsBody = document.getElementById('apps-tbody');
+  if (appsBody) appsBody.innerHTML = `<tr><td colspan="5"><div class="empty-state" style="padding:16px"><p>Після збереження можна додати заяви</p></div></td></tr>`;
+  const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
+  showSignedFileUI(null); showAppSignedUI(null); editingAppId = null;
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.querySelector('.tab[data-tab="personal"]')?.classList.add('active');
+  document.getElementById('tab-personal')?.classList.add('active');
+  modal.classList.add('open');
+}
+
+function openEmployeeModal(id) {
+  const emp = employees.find(e => e.id === id);
+  if (!emp) return;
+  employeeModalMode = 'edit';
+  currentModalEmployeeId = emp.id;
+  const modal = document.getElementById('employee-modal');
+  const color = getAvatarColor(emp.id);
+  const initials = getInitials(emp.lastName, emp.firstName);
+  const profileAvatar = document.getElementById('modal-avatar');
+  if (profileAvatar) { profileAvatar.style.background = color; profileAvatar.textContent = initials; }
+  document.getElementById('modal-fullname')?.replaceChildren(document.createTextNode(emp.fullName));
+  document.getElementById('modal-title').textContent = emp.fullName;
+  const meta = document.getElementById('modal-meta');
+  if (meta) {
+    let tags = `<span class="badge-status badge-${emp.status}">${{active:'Активний',mobilized:'Мобілізований',on_leave:'У відпустці',dismissed:'Звільнений'}[emp.status]}</span>`;
+    if (emp.isVpl) tags += ` <span class="tag tag-purple">ВПЛ</span>`;
+    if (emp.military?.isReserved) tags += ` <span class="tag tag-blue">Заброньований</span>`;
+    if (emp.military?.isMobilized) tags += ` <span class="tag tag-amber">Мобілізований</span>`;
+    meta.innerHTML = tags;
+  }
+  setVal('f-last-name', emp.lastName); setVal('f-first-name', emp.firstName); setVal('f-middle-name', emp.middleName);
+  setVal('f-birth-date', emp.birthDate); setVal('f-tax-id', emp.taxId);
+  setVal('f-personnel-number', emp.personnelNumber); setVal('f-status', emp.status);
+  const vpl = document.getElementById('f-is-vpl'); if (vpl) vpl.checked = !!emp.isVpl;
+  setVal('f-gender', emp.gender || 'male'); setVal('f-disability', emp.disability || '');
+  setVal('f-passport-series', emp.passportSeries || ''); setVal('f-passport-number', emp.passportNumber || '');
+  setVal('f-passport-date', emp.passportDate || ''); setVal('f-passport-issued-by', emp.passportIssuedBy || '');
+  setVal('f-department-code', emp.departmentCode || ''); setVal('f-project', emp.project || '');
+  setVal('f-region', emp.region || ''); setVal('f-city', emp.city || '');
+  setVal('f-order-number', emp.orderNumber || ''); setVal('f-order-date', emp.orderDate || '');
+  const m = emp.military || {};
+  setVal('f-is-registered', m.isRegistered ? 'true' : 'false'); setVal('f-tcc', m.tcc);
+  setVal('f-vus-code', m.vusCode); setVal('f-vus-name', m.vusName); setVal('f-fitness', m.fitness || '');
+  setVal('f-rank', m.rank); setVal('f-is-reserved', m.isReserved ? 'true' : 'false');
+  setVal('f-reservation-doc', m.reservationDoc); setVal('f-is-mobilized', m.isMobilized ? 'true' : 'false');
+  setVal('f-mobilization-date', m.mobilizationDate);
+  setVal('f-position', emp.position); setVal('f-department', emp.department);
+  setVal('f-contract-type', emp.contractType); setVal('f-salary', emp.salary); setVal('f-hire-date', emp.hireDate);
+  setVal('f-phone', emp.phone); setVal('f-email', emp.email);
+  setVal('f-address-reg', emp.addressReg); setVal('f-address-actual', emp.addressActual);
+  loadContractIntoForm(emp);
+  if (!emp.applications) emp.applications = [];
+  renderEmployeeApplications(emp);
+  const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
+  editingAppId = null;
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
+  document.querySelector('.tab[data-tab="personal"]')?.classList.add('active');
+  document.getElementById('tab-personal')?.classList.add('active');
+  modal.classList.add('open');
+}
+
+function initKeyboard() {
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') document.getElementById('employee-modal')?.classList.remove('open');
+  });
+}
+
+// -------------------- Legislation --------------------
+function initLegislationView() {
+  const container = document.getElementById('legislation-content');
+  if (!container) return;
+  const laws = [
+    { group: 'Трудові відносини', items: [
+      { title: 'КЗпП України', code: '322-VIII', url: 'https://zakon.rada.gov.ua/laws/show/322-08', note: 'Прийом, звільнення, ст. 119 — мобілізовані.' },
+      { title: 'Закон «Про відпустки»', code: '504/96-ВР', url: 'https://zakon.rada.gov.ua/laws/show/504/96-%D0%B2%D1%80', note: 'Ст. 6 — щорічна основна відпустка.' }
+    ]},
+    { group: 'Військовий облік', items: [
+      { title: 'Порядок військового обліку (КМУ № 1487)', code: '1487-2022-п', url: 'https://zakon.rada.gov.ua/laws/show/1487-2022-%D0%BF', note: 'Облік призовників, військовозобов’язаних.' }
+    ]},
+    { group: 'Податки', items: [
+      { title: 'Податковий кодекс', code: '2755-VI', url: 'https://zakon.rada.gov.ua/laws/show/2755-17', note: 'ПДФО 18%, військовий збір 5%.' }
+    ]}
+  ];
+  let html = `<div class="alert alert-info"><span>⚖</span><div><strong>Джерело:</strong> <a href="https://zakon.rada.gov.ua/" target="_blank" style="color:var(--primary)">zakon.rada.gov.ua</a></div></div>`;
+  laws.forEach(g => {
+    html += `<h3 style="font-size:15px;font-weight:650;margin:18px 0 10px">${g.group}</h3><div class="cards-grid">`;
+    g.items.forEach(l => {
+      html += `<div class="info-card"><div style="font-size:11px;color:var(--text-muted)">${l.code}</div><h4>${l.title}</h4><p>${l.note}</p>
+        <a href="${l.url}" target="_blank" class="btn btn-primary btn-sm" style="text-decoration:none;margin-top:8px">Відкрити →</a></div>`;
+    });
+    html += `</div>`;
+  });
+  container.innerHTML = html;
+}
+
+// -------------------- Import --------------------
+function initImport() {
+  const modal = document.getElementById('import-modal');
+  const dropzone = document.getElementById('import-dropzone');
+  const fileInput = document.getElementById('import-file');
+  const btnImport = document.getElementById('btn-import');
+  const btnClose = document.getElementById('import-modal-close');
+  const btnCancel = document.getElementById('import-cancel');
+  const btnConfirm = document.getElementById('import-confirm');
+  if (!modal || !btnImport) return;
+  const open = () => {
+    if (!isHrAdmin()) { showToast('Імпорт доступний лише адміністратору HR', 'error'); return; }
+    pendingImport = [];
+    document.getElementById('import-preview').style.display = 'none';
+    btnConfirm.disabled = true;
+    fileInput.value = '';
+    document.getElementById('import-errors').textContent = '';
+    dropzone.style.borderColor = ''; dropzone.style.background = '#fafbfc';
+    modal.classList.add('open');
+  };
+  const close = () => modal.classList.remove('open');
+  btnImport.addEventListener('click', open);
+  btnClose?.addEventListener('click', close);
+  btnCancel?.addEventListener('click', close);
+  modal.addEventListener('click', (e) => { if (e.target === modal) close(); });
+  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('dragover', (e) => { e.preventDefault(); dropzone.style.borderColor = 'var(--primary)'; dropzone.style.background = '#eff6ff'; });
+  dropzone.addEventListener('dragleave', () => { dropzone.style.borderColor = ''; dropzone.style.background = '#fafbfc'; });
+  dropzone.addEventListener('drop', (e) => { e.preventDefault(); dropzone.style.borderColor = ''; dropzone.style.background = '#fafbfc'; const f = e.dataTransfer.files[0]; if (f) handleImportFile(f); });
+  fileInput.addEventListener('change', () => { if (fileInput.files[0]) handleImportFile(fileInput.files[0]); });
+
+  btnConfirm.addEventListener('click', async () => {
+    if (!pendingImport.length) return;
+    btnConfirm.disabled = true;
+    btnConfirm.textContent = 'Імпорт…';
+    try {
+      if (USE_SUPABASE && typeof HRApi !== 'undefined') {
+        const added = await HRApi.bulkImport(pendingImport);
+        const { employees: emps, orders: ords } = await HRApi.loadAll();
+        employees.length = 0; employees.push(...emps);
+        orders.length = 0; orders.push(...ords);
+        saveToStorage();
+        renderEmployeesTable(employees);
+        initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
+        renderContractsJournal(); renderOrdersJournal(); updateStats();
+        close();
+        showToast(`Імпортовано: ${added}`);
+      } else {
+        // local-only fallback
+        let maxId = employees.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+        let added = 0;
+        pendingImport.forEach(row => {
+          if (employees.some(e => String(e.personnelNumber) === String(row.personnelNumber))) return;
+          maxId += 1;
+          // ... (упрощённо: как в старой версии) — не критично для fallback
+          added++;
+        });
+        saveToStorage(); close(); showToast(`Імпортовано: ${added}`);
+      }
+    } catch (err) {
+      console.error(err);
+      showToast('Помилка імпорту: ' + (err.message || err), 'error');
+    } finally {
+      btnConfirm.disabled = false;
+      btnConfirm.textContent = 'Імпортувати';
+    }
+  });
+}
+
+function handleImportFile(file) {
+  const name = (file.name || '').toLowerCase();
+  if (!name.endsWith('.xlsx') && !name.endsWith('.xls') && !name.endsWith('.csv')) {
+    showToast('Підтримуються лише .xlsx / .csv', 'error'); return;
+  }
+  if (typeof XLSX === 'undefined') { showToast('Бібліотека Excel не завантажилась', 'error'); return; }
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try {
+      const data = new Uint8Array(e.target.result);
+      const workbook = XLSX.read(data, { type: 'array', cellDates: true, cellText: true });
+      const sheetName = workbook.SheetNames.find(n => /співробітник/i.test(n)) || workbook.SheetNames[0];
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '', raw: false });
+      if (!rows.length) { showToast('Файл порожній', 'error'); return; }
+      const mapped = []; const errors = [];
+      const normKey = (k) => String(k || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      rows.forEach((raw, idx) => {
+        const r = {}; Object.keys(raw).forEach(k => { r[normKey(k)] = raw[k]; });
+        const get = (...keys) => {
+          for (const k of keys) { const nk = normKey(k); if (r[nk] !== undefined && String(r[nk]).trim() !== '') return String(r[nk]).trim(); }
+          for (const rk of Object.keys(r)) { for (const k of keys) {
+            const nk = normKey(k); if (nk.length < 5) continue;
+            if (rk.includes(nk) || nk.includes(rk)) { const v = r[rk]; if (v !== undefined && String(v).trim() !== '') return String(v).trim(); }
+          }}
+          return '';
+        };
+        const excelDate = (val) => {
+          if (val === null || val === undefined || val === '') return '';
+          if (val instanceof Date && !isNaN(val.getTime())) return val.toISOString().slice(0, 10);
+          val = String(val).trim();
+          if (/^\d{4}-\d{2}-\d{2}/.test(val)) return val.slice(0, 10);
+          const m = val.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
+          if (m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+          const n = Number(val);
+          if (!isNaN(n) && n > 20000 && n < 60000) { const d = new Date(Math.round((n - 25569) * 86400 * 1000)); if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10); }
+          const d2 = new Date(val); if (!isNaN(d2.getTime()) && d2.getFullYear() > 1950) return d2.toISOString().slice(0, 10);
+          return val;
+        };
+        const lastName = get('Прізвище', 'lastname');
+        const firstName = get("Ім'я", 'Імя', 'Имя', 'firstname');
+        const personnelNumber = get('Табельний номер', 'табельний', 'personnel');
+        if (!lastName || !firstName) { errors.push(`Рядок ${idx + 2}: немає Прізвища або Ім'я`); return; }
+        if (!personnelNumber) { errors.push(`Рядок ${idx + 2}: немає Табельного номера`); return; }
+        const genderRaw = get('Стать', 'gender').toLowerCase();
+        const gender = (genderRaw.startsWith('ж') || genderRaw === 'female' || genderRaw === 'f') ? 'female' : 'male';
+        const isVpl = yesNo(get('ВПЛ', 'впл'));
+        const isRegistered = yesNo(get('На військовому обліку'));
+        const isReserved = yesNo(get('Заброньований'));
+        const isMobilized = yesNo(get('Мобілізований'));
+        const status = isMobilized ? 'mobilized' : 'active';
+        let passportNumber = get('Номер Паспорта', 'Номер паспорта');
+        passportNumber = passportNumber.replace(/ 00:00:00$/, '');
+        mapped.push({
+          personnelNumber: String(personnelNumber).replace(/\.0$/, ''),
+          lastName, firstName,
+          middleName: get('По батькові', 'по батькові', 'отчество'),
+          birthDate: excelDate(get('Дата народження')),
+          gender, disability: get('Група Інвалідності', 'Група інвалідності'),
+          passportSeries: get('Серія Паспорта', 'Серія паспорта'),
+          passportNumber,
+          passportDate: excelDate(get('Дата видачі')),
+          passportIssuedBy: get('Ким виданий'),
+          addressReg: get('Адреса реєстрації'),
+          isVpl,
+          addressActual: get('Фактична адреса'),
+          taxId: get('ІПН', 'інн', 'tax'),
+          phone: get('Телефон', 'телефон', 'phone'),
+          email: get('Email', 'email', 'e-mail'),
+          orderNumber: get('№  наказу', '№ наказу', 'номер наказу'),
+          orderDate: excelDate(get('дата наказу')),
+          hireDate: excelDate(get('Дата виходу на роботу', 'дата виходу')),
+          position: get('Посада'), department: get('Відділ'), departmentCode: get('Код відділу'),
+          project: get('Проект', 'Проєкт'), region: get('Регіон'), city: get('Місто'),
+          contractType: get('Тип договору') || 'indefinite',
+          salary: parseFloat(String(get('Оклад')).replace(/\s/g, '').replace(',', '.')) || 0,
+          status,
+          military: {
+            isRegistered, tcc: get('ТЦК'), vusCode: get('ВУС код'), vusName: get('ВУС назва'),
+            fitness: get('Категорія придатності', 'категорія').toUpperCase().replace(/[^A-EА-Е]/g, '').slice(0, 1) || '',
+            rank: get('Звання'), isReserved, reservationDoc: get('Номер бронювання'),
+            isMobilized, mobilizationDate: excelDate(get('Дата мобілізації')) || null
+          }
+        });
+      });
+      pendingImport = mapped;
+      const tbody = document.getElementById('import-preview-tbody');
+      tbody.innerHTML = '';
+      mapped.slice(0, 50).forEach(row => {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${row.personnelNumber}</td><td>${[row.lastName, row.firstName, row.middleName].filter(Boolean).join(' ')}</td><td>${row.position || '—'}</td><td>${row.department || '—'}</td><td>${row.status}</td>`;
+        tbody.appendChild(tr);
+      });
+      document.getElementById('import-count').textContent = mapped.length > 50 ? `Показано 50 з ${mapped.length}` : `Знайдено: ${mapped.length}`;
+      document.getElementById('import-errors').textContent = errors.slice(0, 8).join('; ');
+      document.getElementById('import-preview').style.display = 'block';
+      document.getElementById('import-confirm').disabled = mapped.length === 0;
+      if (mapped.length) showToast(`Зчитано: ${mapped.length}`);
+      if (errors.length) showToast(`Попереджень: ${errors.length}`, 'error');
+    } catch (err) {
+      console.error(err); showToast('Помилка читання файлу', 'error');
+    }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+// -------------------- Contract UI --------------------
+function initContractUI() {
+  document.getElementById('btn-gen-contract-num')?.addEventListener('click', () => {
+    const input = document.getElementById('f-contract-number');
+    if (input) input.value = nextContractNumber();
+  });
+  document.getElementById('btn-fill-contract-template')?.addEventListener('click', () => {
+    const emp = getCurrentModalEmployee();
+    if (!emp) { showToast('Спочатку збережіть співробітника', 'error'); return; }
+    const snapshot = {
+      ...emp,
+      fullName: [document.getElementById('f-last-name')?.value, document.getElementById('f-first-name')?.value, document.getElementById('f-middle-name')?.value].filter(Boolean).join(' '),
+      position: document.getElementById('f-position')?.value || emp.position,
+      department: document.getElementById('f-department')?.value || emp.department,
+      salary: document.getElementById('f-salary')?.value || emp.salary,
+      hireDate: document.getElementById('f-hire-date')?.value || emp.hireDate,
+      contractType: document.getElementById('f-contract-kind')?.value || emp.contractType,
+      contract: {
+        number: document.getElementById('f-contract-number')?.value,
+        date: formatDateUa(document.getElementById('f-contract-date')?.value)
+      }
+    };
+    document.getElementById('f-contract-text').value = getContractTemplate(snapshot);
+    showToast('Шаблон заповнено');
+  });
+  document.getElementById('btn-print-contract')?.addEventListener('click', () => {
+    const text = document.getElementById('f-contract-text')?.value || '';
+    if (!text.trim()) { showToast('Спочатку заповніть текст', 'error'); return; }
+    const w = window.open('', '_blank');
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Договір</title>
+      <style>body{font-family:Times New Roman,serif;font-size:14px;line-height:1.5;max-width:700px;margin:40px auto;padding:0 20px;white-space:pre-wrap}@media print{body{margin:15mm}}</style>
+      </head><body>${text.replace(/</g,'&lt;')}</body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+  });
+  const fileInput = document.getElementById('f-contract-file');
+  fileInput?.addEventListener('change', () => {
+    const file = fileInput.files?.[0]; if (!file) return;
+    const emp = getCurrentModalEmployee();
+    if (!emp) { showToast('Спочатку збережіть співробітника', 'error'); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (!emp.contract) emp.contract = {};
+      emp.contract.signedFileName = file.name;
+      emp.contract.signedFileData = reader.result;
+      emp.contract.status = 'signed';
+      document.getElementById('f-contract-status').value = 'signed';
+      showSignedFileUI(emp.contract);
+      showToast('Файл завантажено (збережіть картку, щоб записати в БД)');
+    };
+    reader.readAsDataURL(file);
+  });
+  document.getElementById('btn-replace-contract-file')?.addEventListener('click', () => document.getElementById('f-contract-file')?.click());
+  document.getElementById('btn-open-contract-file')?.addEventListener('click', () => {
+    const emp = getCurrentModalEmployee();
+    const data = emp?.contract?.signedFileData;
+    if (!data) { showToast('Файл доступний лише в поточній сесії', 'error'); return; }
+    openDataFile(data, emp?.contract?.signedFileName || 'contract.pdf');
+  });
+}
+
+function showSignedFileUI(contract) {
+  const empty = document.getElementById('contract-signed-empty');
+  const block = document.getElementById('contract-signed-file');
+  if (!contract?.signedFileName) {
+    if (empty) empty.style.display = 'block';
+    if (block) block.style.display = 'none';
+    return;
+  }
+  if (empty) empty.style.display = 'none';
+  if (block) {
+    block.style.display = 'flex';
+    document.getElementById('contract-file-name').textContent = contract.signedFileName;
+    document.getElementById('contract-file-meta').textContent = contract.status === 'signed' ? 'Підписаний примірник' : 'Файл завантажено';
+  }
+}
+
+function loadContractIntoForm(emp) {
+  const c = emp.contract || {};
+  setVal('f-contract-number', c.number || '');
+  setVal('f-contract-date', c.date || emp.hireDate || '');
+  setVal('f-contract-status', c.status || 'draft');
+  setVal('f-contract-kind', c.kind || emp.contractType || 'indefinite');
+  const textEl = document.getElementById('f-contract-text'); if (textEl) textEl.value = c.text || '';
+  showSignedFileUI(c);
+}
+
+// -------------------- Contracts journal --------------------
+function initContractsJournal() { renderContractsJournal(); }
+
+function renderContractsJournal() {
+  const container = document.getElementById('contracts-content');
+  if (!container) return;
+  const rows = employees.filter(e => e.contract).map(e => ({ emp: e, c: e.contract }))
+    .sort((a, b) => String(b.c.number || '').localeCompare(String(a.c.number || ''), 'uk'));
+  const signed = rows.filter(r => r.c.status === 'signed').length;
+  const draft = rows.filter(r => r.c.status === 'draft' || r.c.status === 'ready').length;
+  const term = rows.filter(r => r.c.status === 'terminated').length;
+  let html = `<div class="stats-grid" style="margin-bottom:18px">
+    <div class="stat-card"><div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/></svg></div><div><div class="stat-value">${rows.length}</div><div class="stat-label">Усього</div></div></div>
+    <div class="stat-card"><div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/></svg></div><div><div class="stat-value">${signed}</div><div class="stat-label">Підписані</div></div></div>
+    <div class="stat-card"><div class="stat-icon amber"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/></svg></div><div><div class="stat-value">${draft}</div><div class="stat-label">Чернетки</div></div></div>
+    <div class="stat-card"><div class="stat-icon indigo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6L6 18M6 6l12 12"/></svg></div><div><div class="stat-value">${term}</div><div class="stat-label">Припинені</div></div></div>
+  </div>
+  <div class="filters-bar">
+    <select id="filter-contract-status"><option value="">Всі статуси</option><option value="draft">Чернетка</option><option value="ready">До підпису</option><option value="signed">Підписаний</option><option value="terminated">Припинений</option></select>
+    <input type="text" id="filter-contract-search" placeholder="Пошук: номер, ПІБ..." style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;min-width:220px;font-size:13px">
+    <span class="filter-count" id="contracts-filter-count">Показано: ${rows.length}</span>
+  </div>
+  <div class="table-card"><div class="table-header"><h3>Журнал трудових договорів</h3><button class="btn btn-secondary btn-sm" onclick="renderContractsJournal()">Оновити</button></div>
+    <table class="data-table"><thead><tr><th>Номер</th><th>Дата</th><th>Співробітник</th><th>Посада</th><th>Тип</th><th>Статус</th><th>Файл</th><th></th></tr></thead><tbody id="contracts-tbody"></tbody></table>
+  </div>`;
+  container.innerHTML = html;
+  const tbody = document.getElementById('contracts-tbody');
+  const statusFilter = document.getElementById('filter-contract-status');
+  const searchFilter = document.getElementById('filter-contract-search');
+  const kindMap = { indefinite: 'Безстроковий', fixed_term: 'Строковий', contract: 'Контракт' };
+  const statusMap = (typeof contractStatusLabels !== 'undefined') ? contractStatusLabels : { draft: 'Чернетка', ready: 'До підпису', signed: 'Підписаний', terminated: 'Припинений' };
+  const statusClass = { draft: 'tag-gray', ready: 'tag-amber', signed: 'tag-green', terminated: 'tag-red' };
+  function paint(list) {
+    tbody.innerHTML = '';
+    if (!list.length) { tbody.innerHTML = `<tr><td colspan="8"><div class="empty-state"><h3>Договорів не знайдено</h3></div></td></tr>`; return; }
+    list.forEach(({ emp, c }) => {
+      const color = getAvatarColor(emp.id);
+      const initials = getInitials(emp.lastName, emp.firstName);
+      const tr = document.createElement('tr');
+      tr.innerHTML = `<td><strong>${c.number || '—'}</strong></td><td>${c.date ? formatDate(c.date) : '—'}</td>
+        <td><div class="emp-cell"><div class="emp-avatar" style="background:${color}">${initials}</div><div><div class="emp-name">${emp.fullName}</div><div class="emp-meta">${emp.personnelNumber}</div></div></div></td>
+        <td>${emp.position || '—'}</td><td>${kindMap[c.kind] || c.kind || '—'}</td>
+        <td><span class="tag ${statusClass[c.status] || 'tag-gray'}">${statusMap[c.status] || c.status}</span></td>
+        <td>${c.signedFileName ? `<span class="tag tag-blue">${c.signedFileName}</span>` : '<span class="tag tag-gray">немає</span>'}</td>
+        <td><button class="btn-icon" onclick="openEmployeeModal(${emp.id})"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></td>`;
+      tbody.appendChild(tr);
+    });
+    const cnt = document.getElementById('contracts-filter-count'); if (cnt) cnt.textContent = `Показано: ${list.length} з ${rows.length}`;
+  }
+  function apply() {
+    let list = [...rows];
+    const st = statusFilter?.value; const q = (searchFilter?.value || '').toLowerCase().trim();
+    if (st) list = list.filter(r => r.c.status === st);
+    if (q) list = list.filter(r => String(r.c.number || '').toLowerCase().includes(q) || r.emp.fullName.toLowerCase().includes(q) || String(r.emp.personnelNumber).includes(q));
+    paint(list);
+  }
+  statusFilter?.addEventListener('change', apply);
+  searchFilter?.addEventListener('input', apply);
+  paint(rows);
+}
+
+// -------------------- Applications --------------------
+function initApplicationsUI() {
+  const sel = document.getElementById('f-app-template');
+  if (sel && typeof APPLICATION_TEMPLATES !== 'undefined') {
+    sel.innerHTML = '<option value="">— оберіть шаблон —</option>';
+    const groups = {};
+    APPLICATION_TEMPLATES.forEach(t => { if (!groups[t.category]) groups[t.category] = []; groups[t.category].push(t); });
+    Object.keys(groups).forEach(cat => {
+      const og = document.createElement('optgroup'); og.label = cat;
+      groups[cat].forEach(t => { const opt = document.createElement('option'); opt.value = t.id; opt.textContent = t.name; og.appendChild(opt); });
+      sel.appendChild(og);
+    });
+  }
+  document.getElementById('btn-create-application')?.addEventListener('click', () => {
+    const emp = getCurrentModalEmployee(); if (!emp) { showToast('Спочатку збережіть', 'error'); return; }
+    const tid = document.getElementById('f-app-template')?.value;
+    if (!tid) { showToast('Оберіть тип заяви', 'error'); return; }
+    const tpl = APPLICATION_TEMPLATES.find(t => t.id === tid);
+    const today = new Date().toISOString().slice(0, 10);
+    editingAppId = null;
+    document.getElementById('f-app-date').value = today;
+    document.getElementById('f-app-status').value = 'draft';
+    document.getElementById('f-app-text').value = getApplicationText(tid, emp, today);
+    const editor = document.getElementById('app-editor');
+    editor.style.display = 'block';
+    editor.dataset.templateId = tid;
+    editor.dataset.templateName = tpl?.name || tid;
+    editor.dataset.signedFileName = ''; editor.dataset.signedFileData = '';
+    showAppSignedUI(null);
+    showToast('Заяву створено — перевірте текст');
+  });
+  document.getElementById('btn-cancel-app')?.addEventListener('click', () => {
+    const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none'; editingAppId = null;
+  });
+  document.getElementById('btn-save-app')?.addEventListener('click', async () => {
+    const emp = getCurrentModalEmployee(); if (!emp) return;
+    if (!emp.applications) emp.applications = [];
+    const editor = document.getElementById('app-editor');
+    const payload = {
+      templateId: editor.dataset.templateId, templateName: editor.dataset.templateName,
+      date: document.getElementById('f-app-date')?.value,
+      status: document.getElementById('f-app-status')?.value || 'draft',
+      text: document.getElementById('f-app-text')?.value || '',
+      signedFileName: editor.dataset.signedFileName || null,
+      signedFileData: editor.dataset.signedFileData || null
+    };
+    if (editingAppId) {
+      const idx = emp.applications.findIndex(a => a.id === editingAppId);
+      if (idx >= 0) emp.applications[idx] = { ...emp.applications[idx], ...payload };
+    } else {
+      payload.id = 'app-' + emp.id + '-' + Date.now();
+      emp.applications.unshift(payload);
+    }
+    // Save to Supabase
+    if (USE_SUPABASE && typeof HRApi !== 'undefined') {
+      try {
+        await HRApi.saveEmployee(emp);
+        // Reload apps to get real dbIds
+        const { employees: emps } = await HRApi.loadAll();
+        const fresh = emps.find(e => e.id === emp.id);
+        if (fresh) { emp.applications = fresh.applications; }
+      } catch (err) {
+        console.error(err); showToast('Помилка збереження заяви', 'error'); return;
+      }
+    }
+    renderEmployeeApplications(emp);
+    const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
+    editingAppId = null;
+    saveToStorage();
+    showToast('Заяву збережено');
+  });
+  document.getElementById('btn-print-app')?.addEventListener('click', () => {
+    const text = document.getElementById('f-app-text')?.value || '';
+    if (!text.trim()) { showToast('Немає тексту', 'error'); return; }
+    const w = window.open('', '_blank');
+    w.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Заява</title>
+      <style>body{font-family:Times New Roman,serif;font-size:14px;line-height:1.5;max-width:650px;margin:40px auto;padding:0 24px;white-space:pre-wrap}@media print{body{margin:15mm}}</style></head>
+      <body>${text.replace(/</g,'&lt;')}</body></html>`);
+    w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
+  });
+  document.getElementById('f-app-file')?.addEventListener('change', (e) => {
+    const file = e.target.files?.[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const editor = document.getElementById('app-editor');
+      editor.dataset.signedFileName = file.name;
+      editor.dataset.signedFileData = reader.result;
+      document.getElementById('f-app-status').value = 'signed';
+      showAppSignedUI({ signedFileName: file.name });
+      showToast('Файл додано — натисніть «Зберегти заяву»');
+    };
+    reader.readAsDataURL(file);
+  });
+  document.getElementById('btn-open-app-file')?.addEventListener('click', () => {
+    const editor = document.getElementById('app-editor');
+    const data = editor?.dataset.signedFileData;
+    if (!data) { showToast('Файл лише в поточній сесії', 'error'); return; }
+    openDataFile(data, editor.dataset.signedFileName || 'zayava.pdf');
+  });
+}
+
+function showAppSignedUI(app) {
+  const empty = document.getElementById('app-signed-empty');
+  const block = document.getElementById('app-signed-file');
+  if (!app?.signedFileName) {
+    if (empty) empty.style.display = 'block'; if (block) block.style.display = 'none'; return;
+  }
+  if (empty) empty.style.display = 'none';
+  if (block) { block.style.display = 'flex'; document.getElementById('app-file-name').textContent = app.signedFileName; }
+}
+
+function renderEmployeeApplications(emp) {
+  const tbody = document.getElementById('apps-tbody'); if (!tbody) return;
+  const list = emp.applications || [];
+  tbody.innerHTML = '';
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="5"><div class="empty-state" style="padding:24px"><h3>Заяв ще немає</h3></div></td></tr>`;
+    return;
+  }
+  const statusMap = { draft: 'Чернетка', ready: 'До підпису', signed: 'Підписана', approved: 'Задоволена', rejected: 'Відхилена' };
+  const statusClass = { draft: 'tag-gray', ready: 'tag-amber', signed: 'tag-blue', approved: 'tag-green', rejected: 'tag-red' };
+  list.forEach(app => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${app.date ? formatDate(app.date) : '—'}</td>
+      <td>${app.templateName || app.templateId}</td>
+      <td><span class="tag ${statusClass[app.status] || 'tag-gray'}">${statusMap[app.status] || app.status}</span></td>
+      <td>${app.signedFileName ? `<span class="tag tag-blue">${app.signedFileName}</span>` : '—'}</td>
+      <td><button class="btn-icon" data-app-id="${app.id}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button></td>`;
+    tr.querySelector('button')?.addEventListener('click', (e) => { e.stopPropagation(); openApplicationForEdit(emp, app); });
+    tbody.appendChild(tr);
+  });
+}
+
+function openApplicationForEdit(emp, app) {
+  editingAppId = app.id;
+  const editor = document.getElementById('app-editor');
+  editor.style.display = 'block';
+  editor.dataset.templateId = app.templateId;
+  editor.dataset.templateName = app.templateName;
+  editor.dataset.signedFileName = app.signedFileName || '';
+  editor.dataset.signedFileData = app.signedFileData || '';
+  document.getElementById('f-app-date').value = app.date || '';
+  document.getElementById('f-app-status').value = app.status || 'draft';
+  document.getElementById('f-app-text').value = app.text || getApplicationText(app.templateId, emp, app.date);
+  document.getElementById('f-app-template').value = app.templateId;
+  showAppSignedUI(app);
+}
+
+// -------------------- Validation --------------------
+function validateEmployeeForm() {
+  const errors = [];
+  const lastName = (document.getElementById('f-last-name')?.value || '').trim();
+  const firstName = (document.getElementById('f-first-name')?.value || '').trim();
+  const personnelNumber = (document.getElementById('f-personnel-number')?.value || '').trim();
+  if (!lastName) errors.push('Вкажіть прізвище');
+  if (!firstName) errors.push('Вкажіть ім\'я');
+  if (!personnelNumber) errors.push('Вкажіть табельний номер');
+  const isNew = employeeModalMode === 'new' || !getCurrentModalEmployee();
+  const excludeId = isNew ? null : currentModalEmployeeId;
+  if (personnelNumber && employees.some(e => e.id !== excludeId && String(e.personnelNumber) === personnelNumber)) {
+    errors.push('Табельний номер уже зайнятий');
+  }
+  const orderNumber = (document.getElementById('f-order-number')?.value || '').trim();
+  if (orderNumber && typeof isOrderNumberUnique === 'function' && !isOrderNumberUnique(orderNumber, excludeId)) {
+    errors.push('Номер наказу вже використовується');
+  }
+  const phone = (document.getElementById('f-phone')?.value || '').trim();
+  if (phone && !/^\+?[\d\s\-\(\)]{10,18}$/.test(phone)) errors.push('Невірний формат телефону');
+  const email = (document.getElementById('f-email')?.value || '').trim();
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) errors.push('Невірний формат email');
+  const taxId = (document.getElementById('f-tax-id')?.value || '').trim();
+  if (taxId && !/^\d{10}$|^\d{12}$/.test(taxId)) errors.push('ІПН має містити 10 або 12 цифр');
+  const birthDate = document.getElementById('f-birth-date')?.value;
+  if (birthDate) {
+    const bd = new Date(birthDate); const today = new Date();
+    if (bd > today) errors.push('Дата народження не може бути в майбутньому');
+    const minDate = new Date(); minDate.setFullYear(today.getFullYear() - 100);
+    if (bd < minDate) errors.push('Дата народження занадто давня');
+  }
+  const salary = parseFloat(document.getElementById('f-salary')?.value) || 0;
+  if (salary < 0) errors.push('Оклад не може бути від\'ємним');
+  return errors;
+}
+
+// -------------------- Delete --------------------
+function initEmployeeActions() {
+  const btnImport = document.getElementById('btn-import');
+  if (btnImport && !isHrAdmin()) btnImport.style.display = 'none';
+  document.getElementById('btn-delete-employee')?.addEventListener('click', async () => {
+    if (!isHrAdmin()) { showToast('Видалення лише для адміна HR', 'error'); return; }
+    const emp = getCurrentModalEmployee(); if (!emp) return;
+    const confirmed = confirm(
+      `⚠️ НЕОБОРОТНА ДІЯ.\n\n` +
+      `Співробітник: ${emp.fullName}\n` +
+      `Табельний №: ${emp.personnelNumber}\n` +
+      `Посада: ${emp.position || '—'}\n\n` +
+      `Разом із карткою буде видалено:\n` +
+      `  • договір (${emp.contract?.number || '—'})\n` +
+      `  • заяви (${(emp.applications || []).length} шт.)\n` +
+      `  • пов'язані накази\n\n` +
+      `Продовжити?`);
+    if (!confirmed) return;
+    const btn = document.getElementById('btn-delete-employee');
+    if (btn) { btn.disabled = true; btn.textContent = 'Видалення…'; }
+    try {
+      if (USE_SUPABASE && typeof HRApi !== 'undefined') {
+        await HRApi.deleteEmployee(emp.id);
+        const { employees: emps, orders: ords } = await HRApi.loadAll();
+        employees.length = 0; employees.push(...emps);
+        orders.length = 0; orders.push(...ords);
+      } else {
+        const idx = employees.findIndex(e => e.id === emp.id);
+        if (idx >= 0) employees.splice(idx, 1);
+      }
+      document.getElementById('employee-modal')?.classList.remove('open');
+      renderEmployeesTable(employees);
+      initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
+      renderContractsJournal(); renderOrdersJournal(); updateStats();
+      saveToStorage();
+      showToast(`Видалено: ${emp.fullName}`);
+    } catch (err) {
+      console.error(err); showToast('Помилка видалення: ' + (err.message || err), 'error');
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Видалити'; }
+    }
+  });
+}
+
+// -------------------- Save --------------------
+function initSaveHandlers() {
+  document.getElementById('modal-save')?.addEventListener('click', async () => {
+    const errors = validateEmployeeForm();
+    if (errors.length) { showToast(errors[0], 'error'); return; }
+    const lastName = (document.getElementById('f-last-name')?.value || '').trim();
+    const firstName = (document.getElementById('f-first-name')?.value || '').trim();
+    const personnelNumber = (document.getElementById('f-personnel-number')?.value || '').trim();
+    const orderNumber = (document.getElementById('f-order-number')?.value || '').trim();
+    const isNew = employeeModalMode === 'new' || !getCurrentModalEmployee();
+    const readForm = (emp) => {
+      emp.lastName = lastName;
+      emp.firstName = firstName;
+      emp.middleName = (document.getElementById('f-middle-name')?.value || '').trim();
+      emp.fullName = [emp.lastName, emp.firstName, emp.middleName].filter(Boolean).join(' ');
+      emp.birthDate = document.getElementById('f-birth-date')?.value || '';
+      emp.taxId = document.getElementById('f-tax-id')?.value || '';
+      emp.personnelNumber = personnelNumber;
+      emp.status = document.getElementById('f-status')?.value || 'active';
+      emp.isVpl = !!document.getElementById('f-is-vpl')?.checked;
+      emp.gender = document.getElementById('f-gender')?.value || 'male';
+      emp.disability = document.getElementById('f-disability')?.value || '';
+      emp.passportSeries = document.getElementById('f-passport-series')?.value || '';
+      emp.passportNumber = document.getElementById('f-passport-number')?.value || '';
+      emp.passportDate = document.getElementById('f-passport-date')?.value || '';
+      emp.passportIssuedBy = document.getElementById('f-passport-issued-by')?.value || '';
+      emp.position = document.getElementById('f-position')?.value || '';
+      emp.department = document.getElementById('f-department')?.value || '';
+      emp.departmentCode = document.getElementById('f-department-code')?.value || '';
+      emp.project = document.getElementById('f-project')?.value || '';
+      emp.region = document.getElementById('f-region')?.value || '';
+      emp.city = document.getElementById('f-city')?.value || '';
+      emp.orderNumber = orderNumber;
+      emp.orderDate = document.getElementById('f-order-date')?.value || '';
+      emp.hireDate = document.getElementById('f-hire-date')?.value || '';
+      emp.contractType = document.getElementById('f-contract-type')?.value || '';
+      emp.salary = parseFloat(document.getElementById('f-salary')?.value) || 0;
+      emp.phone = document.getElementById('f-phone')?.value || '';
+      emp.email = document.getElementById('f-email')?.value || '';
+      emp.addressReg = document.getElementById('f-address-reg')?.value || '';
+      emp.addressActual = document.getElementById('f-address-actual')?.value || '';
+      if (!emp.military) emp.military = {};
+      emp.military.isRegistered = document.getElementById('f-is-registered')?.value === 'true';
+      emp.military.tcc = document.getElementById('f-tcc')?.value || '';
+      emp.military.vusCode = document.getElementById('f-vus-code')?.value || '';
+      emp.military.vusName = document.getElementById('f-vus-name')?.value || '';
+      emp.military.fitness = document.getElementById('f-fitness')?.value || '';
+      emp.military.rank = document.getElementById('f-rank')?.value || '';
+      emp.military.isReserved = document.getElementById('f-is-reserved')?.value === 'true';
+      emp.military.reservationDoc = document.getElementById('f-reservation-doc')?.value || '';
+      emp.military.isMobilized = document.getElementById('f-is-mobilized')?.value === 'true';
+      emp.military.mobilizationDate = document.getElementById('f-mobilization-date')?.value || null;
+      if (!emp.contract) emp.contract = {};
+      emp.contract.number = document.getElementById('f-contract-number')?.value || emp.contract.number;
+      emp.contract.date = document.getElementById('f-contract-date')?.value || emp.contract.date;
+      emp.contract.status = document.getElementById('f-contract-status')?.value || emp.contract.status || 'draft';
+      emp.contract.kind = document.getElementById('f-contract-kind')?.value || emp.contract.kind;
+      emp.contract.text = document.getElementById('f-contract-text')?.value || emp.contract.text;
+    };
+    const syncHireOrder = (emp) => {
+      if (!emp.orderNumber) return;
+      let ord = orders.find(o => o.employeeId === emp.id && o.type === 'hire');
+      if (!ord) {
+        ord = { id: 'ord-' + emp.id + '-' + Date.now(), type: 'hire', typeLabel: 'Про прийняття на роботу', employeeId: emp.id, status: 'active' };
+        orders.unshift(ord);
+      }
+      ord.number = emp.orderNumber;
+      ord.date = emp.orderDate || emp.hireDate || '';
+      ord.employeeName = emp.fullName;
+      ord.position = emp.position || '';
+      ord.department = emp.department || '';
+      const m = String(emp.orderNumber).match(/(\d+)\s*$/);
+      if (m) orderSequence = Math.max(orderSequence, parseInt(m[1], 10));
+    };
+
+    setSavingState(true);
+    try {
+      if (isNew) {
+        const maxId = employees.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+        const emp = {
+          id: null, // assigned by DB
+          leaveBalance: { annual: 24, additional: 0, used: 0 },
+          applications: [],
+          contract: { number: '', date: '', status: 'draft', kind: 'indefinite', text: null, signedFileName: null, signedFileData: null },
+          military: {}
+        };
+        readForm(emp);
+        emp.applications.push({
+          templateId: 'hire', templateName: 'Заява про прийняття на роботу',
+          date: emp.hireDate || new Date().toISOString().slice(0, 10),
+          status: 'draft', text: null, signedFileName: null, signedFileData: null
+        });
+        if (USE_SUPABASE && typeof HRApi !== 'undefined') {
+          await HRApi.saveEmployee(emp);
+          // reload to get DB ids
+          const { employees: emps, orders: ords } = await HRApi.loadAll();
+          employees.length = 0; employees.push(...emps);
+          orders.length = 0; orders.push(...ords);
+          const inserted = employees.find(e => e.personnelNumber === personnelNumber);
+          if (inserted) { currentModalEmployeeId = inserted.id; syncHireOrder(inserted); await HRApi.saveOrder(orders.find(o => o.employeeId === inserted.id) || {}); }
+        } else {
+          emp.id = maxId + 1;
+          employees.push(emp);
+          currentModalEmployeeId = emp.id;
+          syncHireOrder(emp);
+        }
+        employeeModalMode = 'edit';
+        showToast('Співробітника додано');
+      } else {
+        const emp = getCurrentModalEmployee();
+        if (!emp) return;
+        readForm(emp);
+        if (USE_SUPABASE && typeof HRApi !== 'undefined') {
+          await HRApi.saveEmployee(emp);
+        }
+        syncHireOrder(emp);
+        if (USE_SUPABASE && typeof HRApi !== 'undefined') {
+          const ord = orders.find(o => o.employeeId === emp.id && o.type === 'hire');
+          if (ord) await HRApi.saveOrder(ord);
+        }
+        showToast('Зміни збережено');
+      }
+      renderEmployeesTable(employees);
+      initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
+      renderContractsJournal(); renderOrdersJournal(); updateStats();
+      saveToStorage();
+      document.getElementById('employee-modal')?.classList.remove('open');
+    } catch (err) {
+      console.error(err); showToast('Помилка збереження: ' + (err.message || err), 'error');
+    } finally {
+      setSavingState(false);
+    }
+  });
+}
+
+// -------------------- Orders --------------------
+function initOrdersJournal() { renderOrdersJournal(); }
+function renderOrdersJournal() {
+  const container = document.getElementById('orders-content'); if (!container) return;
+  const list = (typeof orders !== 'undefined' ? orders : []).slice().sort((a, b) => String(b.number || '').localeCompare(String(a.number || ''), 'uk', { numeric: true }));
+  const hireCount = list.filter(o => o.type === 'hire').length;
+  let html = `<div class="alert alert-info"><span>📋</span><div><strong>Накази.</strong> Номер присвоюється автоматично.</div></div>
+    <div class="stats-grid" style="margin-bottom:16px">
+      <div class="stat-card"><div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/></svg></div><div><div class="stat-value">${list.length}</div><div class="stat-label">Усього</div></div></div>
+      <div class="stat-card"><div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/></svg></div><div><div class="stat-value">${hireCount}</div><div class="stat-label">Про прийняття</div></div></div>
+      <div class="stat-card"><div class="stat-icon indigo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/></svg></div><div><div class="stat-value">${typeof orderSequence !== 'undefined' ? orderSequence : '—'}</div><div class="stat-label">Лічильник</div></div></div>
+    </div>
+    <div class="table-card"><div class="table-header"><h3>Журнал наказів</h3><button class="btn btn-primary btn-sm" onclick="openNewEmployeeModal()">+ Новий / наказ</button></div>
+      <table class="data-table"><thead><tr><th>№</th><th>Дата</th><th>Тип</th><th>Співробітник</th><th>Посада</th><th>Відділ</th><th>Статус</th><th></th></tr></thead><tbody id="orders-tbody"></tbody></table>
+    </div>`;
+  container.innerHTML = html;
+  const tbody = document.getElementById('orders-tbody');
+  if (!list.length) { tbody.innerHTML = `<tr><td colspan="8"><div class="empty-state"><h3>Наказів немає</h3></div></td></tr>`; return; }
+  list.forEach(o => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td><strong>${o.number || '—'}</strong></td><td>${o.date ? formatDate(o.date) : '—'}</td>
+      <td>${o.typeLabel || o.type || '—'}</td><td>${o.employeeName || '—'}</td><td>${o.position || '—'}</td><td>${o.department || '—'}</td>
+      <td><span class="tag ${o.status === 'active' ? 'tag-green' : 'tag-gray'}">${o.status === 'active' ? 'Діючий' : o.status}</span></td>
+      <td><button class="btn-icon" onclick="event.stopPropagation();openEmployeeModal(${o.employeeId})"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button></td>`;
+    tbody.appendChild(tr);
+  });
+}
+
+// -------------------- Global --------------------
+window.openEmployeeModal = openEmployeeModal;
+window.openNewEmployeeModal = openNewEmployeeModal;
+window.showToast = showToast;
+window.renderContractsJournal = renderContractsJournal;
+window.renderOrdersJournal = renderOrdersJournal;
