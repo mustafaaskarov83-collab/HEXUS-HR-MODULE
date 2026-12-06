@@ -1021,12 +1021,20 @@ function handleImportFile(file) {
         });
       });
 
-      const seen = new Set();
+      const seenPersonnel = new Set();
+      const seenTaxIds = new Set();
       const unique = [];
       mapped.forEach(row => {
-        const key = row.personnelNumber ? 'p:' + row.personnelNumber : (row.taxId ? 't:' + row.taxId : '');
-        if (key && seen.has(key)) { errors.push('Дублікат у файлі: ' + (row.personnelNumber || row.taxId)); return; }
-        if (key) seen.add(key);
+        const personnelKey = row.personnelNumber ? String(row.personnelNumber).trim() : '';
+        const taxKey = row.taxId ? String(row.taxId).trim() : '';
+        const duplicatePersonnel = personnelKey && seenPersonnel.has(personnelKey);
+        const duplicateTax = taxKey && seenTaxIds.has(taxKey);
+        if (duplicatePersonnel || duplicateTax) {
+          errors.push('Дублікат у файлі: ' + (personnelKey || taxKey));
+          return;
+        }
+        if (personnelKey) seenPersonnel.add(personnelKey);
+        if (taxKey) seenTaxIds.add(taxKey);
         unique.push(row);
       });
       pendingImport = unique;
