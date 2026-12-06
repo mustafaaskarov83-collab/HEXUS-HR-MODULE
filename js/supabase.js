@@ -415,10 +415,20 @@ const HRApi = {
     for (const row of rows) {
       const personnelNumber = String(row.personnelNumber || '').trim();
       const taxId = String(row.taxId || '').trim();
-      const existingEmployee = (existingEmployees || []).find(r =>
-        (personnelNumber && String(r.personnel_number || '').trim() === personnelNumber) ||
-        (!personnelNumber && taxId && String(r.tax_id || '').trim() === taxId)
-      );
+      const personnelMatch = personnelNumber
+        ? (existingEmployees || []).find(r => String(r.personnel_number || '').trim() === personnelNumber)
+        : null;
+      const taxMatch = taxId
+        ? (existingEmployees || []).find(r => String(r.tax_id || '').trim() === taxId)
+        : null;
+
+      // If the two identifiers point to different people, stop this row for manual review.
+      if (personnelMatch && taxMatch && String(personnelMatch.id) !== String(taxMatch.id)) {
+        result.failed++;
+        result.errors.push('Конфлікт ідентифікаторів для табельного номера ' + personnelNumber + ' та ІПН ' + taxId);
+        continue;
+      }
+      const existingEmployee = personnelMatch || taxMatch;
       if (existingEmployee) {
         result.skipped++;
         // A previous partial import may have saved the employee but not its order.
