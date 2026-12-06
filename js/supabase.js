@@ -2,11 +2,15 @@
 // NEXUS HR — Supabase client + API layer
 // =====================================================
 
-// ⚠️ ЗАМЕНИ НА СВОИ ЗНАЧЕНИЯ:
 const SUPABASE_URL = 'https://aqifyvuqjaqhnptzjzmx.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_TOAr6JsoH5gz7XLsKNGL-Q_PTp657Su';
 
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+// Storage
+const FILES_BUCKET = 'hr-files';
+const MAX_FILE_SIZE = 10 * 1024 * 1024; // 10 MB
+const ALLOWED_FILE_TYPES = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
 
 // =====================================================
 // Мапперы: DB row ↔ JS object
@@ -87,6 +91,8 @@ function employeeToDb(emp) {
   };
 }
 
+// В колонке signed_file_url хранится ПУТЬ к файлу в бакете hr-files
+// (не публичная ссылка). Временная ссылка выдаётся через HRApi.getFileUrl().
 function dbToContract(r) {
   return {
     number: r.number || '',
@@ -95,7 +101,7 @@ function dbToContract(r) {
     kind: r.kind || 'indefinite',
     text: r.body || '',
     signedFileName: r.signed_file_name || null,
-    signedFileData: null
+    signedFilePath: r.signed_file_url || null
   };
 }
 
@@ -106,7 +112,8 @@ function contractToDb(c) {
     status: c.status || 'draft',
     kind: c.kind || 'indefinite',
     body: c.text || null,
-    signed_file_name: c.signedFileName || null
+    signed_file_name: c.signedFileName || null,
+    signed_file_url: c.signedFilePath || null
   };
 }
 
@@ -120,8 +127,7 @@ function dbToApplication(r) {
     status: r.status || 'draft',
     text: r.body || '',
     signedFileName: r.signed_file_name || null,
-    signedFileData: null,
-    // Новые поля для отпуска
+    signedFilePath: r.signed_file_url || null,
     leaveStart: r.leave_start || '',
     leaveEnd: r.leave_end || '',
     leaveDays: r.leave_days || 0
@@ -136,7 +142,7 @@ function applicationToDb(a) {
     status: a.status || 'draft',
     body: a.text || null,
     signed_file_name: a.signedFileName || null,
-    // Новые поля для отпуска
+    signed_file_url: a.signedFilePath || null,
     leave_start: a.leaveStart || null,
     leave_end: a.leaveEnd || null,
     leave_days: a.leaveDays || 0
@@ -270,10 +276,11 @@ const HRApi = {
     // Контракт — 1 на сотрудника: delete + insert
     await supabaseClient.from('hr_contracts').delete().eq('employee_id', dbId);
     if (emp.contract && emp.contract.number) {
-      await supabaseClient.from('hr_contracts').insert({
+      const { error: cErr } = await supabaseClient.from('hr_contracts').insert({
         employee_id: dbId,
         ...contractToDb(emp.contract)
       });
+      if (cErr) throw cErr;
     }
 
     // Заявки — delete + insert (просто и надёжно)
@@ -290,10 +297,28 @@ const HRApi = {
     return emp;
   },
 
-  /** Удалить сотрудника — каскадно удалит contract/applications/orders */
+  /** Удалить сотрудника — каскадно удалит contract/applications/orders, а также его файлы из Storage */
   async deleteEmployee(id) {
+    // Сначала собираем пути файлов, пока записи ещё есть в БД
+    const paths = [];
+    try {
+      const [c, a] = await Promise.all([
+        supabaseClient.from('hr_contracts').select('signed_file_url').eq('employee_id', id),
+        supabaseClient.from('hr_applications').select('signed_file_url').eq('employee_id', id)
+      ]);
+      (c.data || []).forEach(r => { if (r.signed_file_url) paths.push(r.signed_file_url); });
+      (a.data || []).forEach(r => { if (r.signed_file_url) paths.push(r.signed_file_url); });
+    } catch (e) {
+      console.warn('[NEXUS HR] could not collect file paths before delete:', e);
+    }
+
     const { error } = await supabaseClient.from('hr_employees').delete().eq('id', id);
     if (error) throw error;
+
+    if (paths.length) {
+      const { error: rmErr } = await supabaseClient.storage.from(FILES_BUCKET).remove(paths);
+      if (rmErr) console.warn('[NEXUS HR] storage cleanup failed:', rmErr);
+    }
   },
 
   /** Сохранить наказ */
@@ -308,6 +333,51 @@ const HRApi = {
       order.dbId = data.id;
     }
     return order;
+  },
+
+  // ===================================================
+  // Storage (бакет hr-files, приватный)
+  // ===================================================
+
+  /**
+   * Загрузить файл в Storage.
+   * folder: 'contract' | 'applications'
+   * Возвращает путь внутри бакета (его и храним в БД).
+   * Имя файла в Storage — технический (timestamp), оригинальное имя хранится в signed_file_name.
+   */
+  async uploadFile(file, employeeId, folder) {
+    if (!file) throw new Error('Файл не вибрано');
+    if (file.size > MAX_FILE_SIZE) throw new Error('Файл більший за 10 МБ');
+    if (!ALLOWED_FILE_TYPES.includes(file.type)) {
+      throw new Error('Дозволені лише PDF, JPG, PNG, WEBP');
+    }
+    const extFromName = (file.name.split('.').pop() || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const extFromMime = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[file.type];
+    const ext = extFromName || extFromMime || 'bin';
+    const path = `employees/${employeeId}/${folder}/${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
+
+    const { error } = await supabaseClient.storage
+      .from(FILES_BUCKET)
+      .upload(path, file, { contentType: file.type, upsert: false });
+    if (error) throw error;
+    return path;
+  },
+
+  /** Временная ссылка на файл (по умолчанию 10 минут) */
+  async getFileUrl(path, expiresInSec = 600) {
+    if (!path) throw new Error('Немає шляху до файлу');
+    const { data, error } = await supabaseClient.storage
+      .from(FILES_BUCKET)
+      .createSignedUrl(path, expiresInSec);
+    if (error) throw error;
+    return data.signedUrl;
+  },
+
+  /** Удалить файл из Storage (ошибки не фатальны) */
+  async deleteFile(path) {
+    if (!path) return;
+    const { error } = await supabaseClient.storage.from(FILES_BUCKET).remove([path]);
+    if (error) console.warn('[NEXUS HR] deleteFile failed:', path, error);
   },
 
   /** Массовый импорт из Excel (для пачки сотрудников) */
@@ -355,8 +425,8 @@ const HRApi = {
           status: 'draft',
           text: null,
           signedFileName: null,
-          signedFileData: null,
-          leaveStart: null, // Новые поля
+          signedFilePath: null,
+          leaveStart: null,
           leaveEnd: null,
           leaveDays: 0
         }],
@@ -367,7 +437,7 @@ const HRApi = {
           kind: 'indefinite',
           text: null,
           signedFileName: null,
-          signedFileData: null
+          signedFilePath: null
         }
       };
       try {

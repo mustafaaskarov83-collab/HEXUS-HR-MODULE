@@ -1,5 +1,5 @@
 // =====================================================
-// NEXUS HR Module — Application Logic (v5, Leave Logic)
+// NEXUS HR Module — Application Logic (v6, Storage Files)
 // =====================================================
 
 // -------------------- State --------------------
@@ -87,11 +87,7 @@ function loadFromStorage() {
 
 function serializeState() {
   return {
-    employees: employees.map(emp => ({
-      ...emp,
-      contract: emp.contract ? { ...emp.contract, signedFileData: null } : emp.contract,
-      applications: (emp.applications || []).map(a => ({ ...a, signedFileData: null }))
-    })),
+    employees,
     orders,
     contractSequence,
     orderSequence
@@ -144,7 +140,7 @@ async function bootstrapData() {
 document.addEventListener('DOMContentLoaded', async () => {
   initAuth();
   await new Promise(r => setTimeout(r, 500));
-  
+
   const { data: { session } } = await supabaseClient.auth.getSession();
   if (!session) return;
 
@@ -214,11 +210,27 @@ function yesNo(val) {
   const s = String(val).trim().toLowerCase();
   return s === 'так' || s === 'yes' || s === 'true' || s === '1' || s === 'y';
 }
-function openDataFile(dataUrl, name) {
-  const a = document.createElement('a');
-  a.href = dataUrl; a.target = '_blank'; a.download = name || 'file.pdf'; a.click();
-}
 function getCurrentModalEmployee() { return employees.find(e => e.id === currentModalEmployeeId); }
+
+// Табельный номер присваивает система (в Supabase — триггер БД).
+// Локальный вариант нужен только в офлайн-режиме (USE_SUPABASE = false).
+function nextPersonnelNumberLocal() {
+  const max = employees.reduce((m, e) => {
+    const n = /^\d+$/.test(String(e.personnelNumber)) ? parseInt(e.personnelNumber, 10) : 0;
+    return Math.max(m, n);
+  }, 0);
+  return String(max + 1);
+}
+// Поле табельного номера всегда только для чтения
+function lockPersonnelNumberField(isNew) {
+  const el = document.getElementById('f-personnel-number');
+  if (!el) return;
+  el.readOnly = true;
+  el.style.background = '#f1f5f9';
+  el.style.cursor = 'not-allowed';
+  el.placeholder = isNew ? 'Присвоюється автоматично' : '';
+  el.title = 'Табельний номер присвоюється системою автоматично';
+}
 function setSavingState(isSaving) {
   const btn = document.getElementById('modal-save');
   if (!btn) return;
@@ -235,6 +247,36 @@ function calculateLeaveDays(start, end) {
   if (isNaN(d1) || isNaN(d2) || d2 < d1) return 0;
   const diffTime = Math.abs(d2 - d1);
   return Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
+}
+
+// -------------------- Files (Supabase Storage) --------------------
+/** Открыть файл из Storage во вкладке по временной ссылке */
+async function openStorageFile(path) {
+  if (!path) { showToast('Файл не знайдено', 'error'); return; }
+  if (!USE_SUPABASE || typeof HRApi === 'undefined') {
+    showToast('Перегляд файлів потребує зв\'язку з базою', 'error');
+    return;
+  }
+  // Вкладку открываем сразу (иначе браузер блокирует popup после await)
+  const w = window.open('', '_blank');
+  try {
+    const url = await HRApi.getFileUrl(path);
+    if (w) w.location.href = url;
+    else window.location.href = url;
+  } catch (err) {
+    if (w) w.close();
+    console.error(err);
+    showToast('Не вдалося відкрити файл: ' + (err.message || err), 'error');
+  }
+}
+
+/** Проверка, что можно загружать файлы */
+function canUploadFiles() {
+  if (!USE_SUPABASE || typeof HRApi === 'undefined') {
+    showToast('Завантаження файлів потребує зв\'язку з базою', 'error');
+    return false;
+  }
+  return true;
 }
 
 // -------------------- Navigation --------------------
@@ -540,6 +582,8 @@ function openNewEmployeeModal() {
   setVal('f-order-date', today); setVal('f-hire-date', today);
   setVal('f-order-number', nextOrderNumber());
   setVal('f-contract-date', today);
+  setVal('f-personnel-number', '');
+  lockPersonnelNumberField(true);
   setVal('f-contract-number', typeof nextContractNumber === 'function' ? nextContractNumber() : '');
   const profileAvatar = document.getElementById('modal-avatar');
   if (profileAvatar) { profileAvatar.style.background = '#94a3b8'; profileAvatar.textContent = '+'; }
@@ -598,6 +642,7 @@ function openEmployeeModal(id) {
   setVal('f-contract-type', emp.contractType); setVal('f-salary', emp.salary); setVal('f-hire-date', emp.hireDate);
   setVal('f-phone', emp.phone); setVal('f-email', emp.email);
   setVal('f-address-reg', emp.addressReg); setVal('f-address-actual', emp.addressActual);
+  lockPersonnelNumberField(false);
   loadContractIntoForm(emp);
   if (!emp.applications) emp.applications = [];
   renderEmployeeApplications(emp);
@@ -753,7 +798,6 @@ function handleImportFile(file) {
         const firstName = get("Ім'я", 'Імя', 'Имя', 'firstname');
         const personnelNumber = get('Табельний номер', 'табельний', 'personnel');
         if (!lastName || !firstName) { errors.push(`Рядок ${idx + 2}: немає Прізвища або Ім'я`); return; }
-        if (!personnelNumber) { errors.push(`Рядок ${idx + 2}: немає Табельного номера`); return; }
         const genderRaw = get('Стать', 'gender').toLowerCase();
         const gender = (genderRaw.startsWith('ж') || genderRaw === 'female' || genderRaw === 'f') ? 'female' : 'male';
         const isVpl = yesNo(get('ВПЛ', 'впл'));
@@ -800,7 +844,7 @@ function handleImportFile(file) {
       tbody.innerHTML = '';
       mapped.slice(0, 50).forEach(row => {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${row.personnelNumber}</td><td>${[row.lastName, row.firstName, row.middleName].filter(Boolean).join(' ')}</td><td>${row.position || '—'}</td><td>${row.department || '—'}</td><td>${row.status}</td>`;
+        tr.innerHTML = `<td>${row.personnelNumber || '<em>авто</em>'}</td><td>${[row.lastName, row.firstName, row.middleName].filter(Boolean).join(' ')}</td><td>${row.position || '—'}</td><td>${row.department || '—'}</td><td>${row.status}</td>`;
         tbody.appendChild(tr);
       });
       document.getElementById('import-count').textContent = mapped.length > 50 ? `Показано 50 з ${mapped.length}` : `Знайдено: ${mapped.length}`;
@@ -850,29 +894,40 @@ function initContractUI() {
       </head><body>${text.replace(/</g,'&lt;')}</body></html>`);
     w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
   });
+
+  // Загрузка скана договора -> Supabase Storage
   const fileInput = document.getElementById('f-contract-file');
-  fileInput?.addEventListener('change', () => {
+  fileInput?.addEventListener('change', async () => {
     const file = fileInput.files?.[0]; if (!file) return;
     const emp = getCurrentModalEmployee();
-    if (!emp) { showToast('Спочатку збережіть співробітника', 'error'); return; }
-    const reader = new FileReader();
-    reader.onload = () => {
+    if (!emp) { showToast('Спочатку збережіть співробітника', 'error'); fileInput.value = ''; return; }
+    if (!canUploadFiles()) { fileInput.value = ''; return; }
+
+    showToast('Завантаження файлу…');
+    try {
+      const newPath = await HRApi.uploadFile(file, emp.id, 'contract');
       if (!emp.contract) emp.contract = {};
+      // Старый файл удалим только после успешного сохранения карточки
+      if (emp.contract.signedFilePath && !emp.contract._replacedPath) {
+        emp.contract._replacedPath = emp.contract.signedFilePath;
+      }
       emp.contract.signedFileName = file.name;
-      emp.contract.signedFileData = reader.result;
+      emp.contract.signedFilePath = newPath;
       emp.contract.status = 'signed';
       document.getElementById('f-contract-status').value = 'signed';
       showSignedFileUI(emp.contract);
-      showToast('Файл завантажено (збережіть картку, щоб записати в БД)');
-    };
-    reader.readAsDataURL(file);
+      showToast('Файл завантажено — натисніть «Зберегти», щоб записати в картку');
+    } catch (err) {
+      console.error(err);
+      showToast('Помилка завантаження: ' + (err.message || err), 'error');
+    } finally {
+      fileInput.value = '';
+    }
   });
   document.getElementById('btn-replace-contract-file')?.addEventListener('click', () => document.getElementById('f-contract-file')?.click());
   document.getElementById('btn-open-contract-file')?.addEventListener('click', () => {
     const emp = getCurrentModalEmployee();
-    const data = emp?.contract?.signedFileData;
-    if (!data) { showToast('Файл доступний лише в поточній сесії', 'error'); return; }
-    openDataFile(data, emp?.contract?.signedFileName || 'contract.pdf');
+    openStorageFile(emp?.contract?.signedFilePath);
   });
 }
 
@@ -996,7 +1051,7 @@ function initApplicationsUI() {
     const tpl = APPLICATION_TEMPLATES.find(t => t.id === tid);
     const today = new Date().toISOString().slice(0, 10);
     editingAppId = null;
-    
+
     // Сброс полей отпуска
     const isLeave = tid.startsWith('leave_');
     const leaveBlock = document.getElementById('leave-details-block');
@@ -1008,35 +1063,45 @@ function initApplicationsUI() {
     document.getElementById('f-app-date').value = today;
     document.getElementById('f-app-status').value = 'draft';
     document.getElementById('f-app-text').value = getApplicationText(tid, emp, today);
-    
+
     const editor = document.getElementById('app-editor');
     editor.style.display = 'block';
     editor.dataset.templateId = tid;
     editor.dataset.templateName = tpl?.name || tid;
-    editor.dataset.signedFileName = ''; editor.dataset.signedFileData = '';
+    editor.dataset.signedFileName = '';
+    editor.dataset.signedFilePath = '';
+    editor.dataset.originalFilePath = '';
     showAppSignedUI(null);
     showToast('Заяву створено — перевірте текст');
   });
-  document.getElementById('btn-cancel-app')?.addEventListener('click', () => {
-    const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none'; editingAppId = null;
+  document.getElementById('btn-cancel-app')?.addEventListener('click', async () => {
+    const editor = document.getElementById('app-editor');
+    // Если во время редактирования загрузили новый файл, а заяву не сохранили — убираем «осиротевший» файл
+    const pending = editor?.dataset.signedFilePath;
+    const original = editor?.dataset.originalFilePath;
+    if (pending && pending !== original && typeof HRApi !== 'undefined') {
+      await HRApi.deleteFile(pending);
+    }
+    if (editor) editor.style.display = 'none';
+    editingAppId = null;
   });
   document.getElementById('btn-save-app')?.addEventListener('click', async () => {
     const emp = getCurrentModalEmployee(); if (!emp) return;
     if (!emp.applications) emp.applications = [];
     const editor = document.getElementById('app-editor');
-    
+
     const isLeave = editor.dataset.templateId && editor.dataset.templateId.startsWith('leave_');
     const newStatus = document.getElementById('f-app-status')?.value || 'draft';
-    
+
     // Собираем данные
     const payload = {
-      templateId: editor.dataset.templateId, 
+      templateId: editor.dataset.templateId,
       templateName: editor.dataset.templateName,
       date: document.getElementById('f-app-date')?.value,
       status: newStatus,
       text: document.getElementById('f-app-text')?.value || '',
       signedFileName: editor.dataset.signedFileName || null,
-      signedFileData: editor.dataset.signedFileData || null,
+      signedFilePath: editor.dataset.signedFilePath || null,
       leaveStart: isLeave ? (document.getElementById('f-app-leave-start')?.value || null) : null,
       leaveEnd: isLeave ? (document.getElementById('f-app-leave-end')?.value || null) : null,
       leaveDays: isLeave ? (parseInt(document.getElementById('f-app-leave-days')?.value) || 0) : 0
@@ -1083,9 +1148,14 @@ function initApplicationsUI() {
         await HRApi.saveEmployee(emp);
         const { employees: emps } = await HRApi.loadAll();
         const fresh = emps.find(e => e.id === emp.id);
-        if (fresh) { 
-          emp.applications = fresh.applications; 
-          emp.leaveBalance = fresh.leaveBalance; 
+        if (fresh) {
+          emp.applications = fresh.applications;
+          emp.leaveBalance = fresh.leaveBalance;
+        }
+        // Заменили файл заявы — старый больше не нужен
+        const original = editor.dataset.originalFilePath;
+        if (original && original !== payload.signedFilePath) {
+          await HRApi.deleteFile(original);
         }
       } catch (err) {
         console.error(err); showToast('Помилка збереження заяви', 'error'); return;
@@ -1094,13 +1164,13 @@ function initApplicationsUI() {
     renderEmployeeApplications(emp);
     renderApplicationsJournal();
     initLeavesView(); // Обновляем вкладку с балансом
-    
+
     const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
     editingAppId = null;
     saveToStorage();
     showToast(balanceDiff < 0 ? 'Заяву скасовано, дні повернено' : 'Заяву збережено');
   });
-  
+
   document.getElementById('btn-print-app')?.addEventListener('click', () => {
     const text = document.getElementById('f-app-text')?.value || '';
     if (!text.trim()) { showToast('Немає тексту', 'error'); return; }
@@ -1110,25 +1180,39 @@ function initApplicationsUI() {
       <body>${text.replace(/</g,'&lt;')}</body></html>`);
     w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
   });
-  
-  document.getElementById('f-app-file')?.addEventListener('change', (e) => {
-    const file = e.target.files?.[0]; if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
+
+  // Загрузка скана заявы -> Supabase Storage
+  document.getElementById('f-app-file')?.addEventListener('change', async (e) => {
+    const input = e.target;
+    const file = input.files?.[0]; if (!file) return;
+    const emp = getCurrentModalEmployee();
+    if (!emp) { showToast('Спочатку збережіть співробітника', 'error'); input.value = ''; return; }
+    if (!canUploadFiles()) { input.value = ''; return; }
+
+    showToast('Завантаження файлу…');
+    try {
       const editor = document.getElementById('app-editor');
+      const newPath = await HRApi.uploadFile(file, emp.id, 'applications');
+      // Если до этого в этой же сессии редактирования уже загружали новый файл (не сохранённый) — удаляем его
+      const prevPending = editor.dataset.signedFilePath;
+      if (prevPending && prevPending !== editor.dataset.originalFilePath) {
+        await HRApi.deleteFile(prevPending);
+      }
       editor.dataset.signedFileName = file.name;
-      editor.dataset.signedFileData = reader.result;
+      editor.dataset.signedFilePath = newPath;
       document.getElementById('f-app-status').value = 'signed';
       showAppSignedUI({ signedFileName: file.name });
       showToast('Файл додано — натисніть «Зберегти заяву»');
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      console.error(err);
+      showToast('Помилка завантаження: ' + (err.message || err), 'error');
+    } finally {
+      input.value = '';
+    }
   });
   document.getElementById('btn-open-app-file')?.addEventListener('click', () => {
     const editor = document.getElementById('app-editor');
-    const data = editor?.dataset.signedFileData;
-    if (!data) { showToast('Файл лише в поточній сесії', 'error'); return; }
-    openDataFile(data, editor.dataset.signedFileName || 'zayava.pdf');
+    openStorageFile(editor?.dataset.signedFilePath);
   });
 }
 
@@ -1171,12 +1255,13 @@ function openApplicationForEdit(emp, app) {
   editor.dataset.templateId = app.templateId;
   editor.dataset.templateName = app.templateName;
   editor.dataset.signedFileName = app.signedFileName || '';
-  editor.dataset.signedFileData = app.signedFileData || '';
-  
+  editor.dataset.signedFilePath = app.signedFilePath || '';
+  editor.dataset.originalFilePath = app.signedFilePath || '';
+
   const isLeave = app.templateId && app.templateId.startsWith('leave_');
   const leaveBlock = document.getElementById('leave-details-block');
   if (leaveBlock) leaveBlock.style.display = isLeave ? 'block' : 'none';
-  
+
   if (isLeave) {
     setVal('f-app-leave-start', app.leaveStart || '');
     setVal('f-app-leave-end', app.leaveEnd || '');
@@ -1309,7 +1394,7 @@ function renderApplicationsJournal() {
       `;
       tbody.appendChild(tr);
     });
-    const cnt = document.getElementById('apps-filter-count'); 
+    const cnt = document.getElementById('apps-filter-count');
     if (cnt) cnt.textContent = `Показано: ${list.length} з ${allApps.length}`;
   }
 
@@ -1317,7 +1402,7 @@ function renderApplicationsJournal() {
     let list = [...allApps];
     const st = statusFilter?.value;
     const q = (searchFilter?.value || '').toLowerCase().trim();
-    
+
     if (st) list = list.filter(a => a.status === st);
     if (q) {
       list = list.filter(a =>
@@ -1342,8 +1427,9 @@ function validateEmployeeForm() {
   const personnelNumber = (document.getElementById('f-personnel-number')?.value || '').trim();
   if (!lastName) errors.push('Вкажіть прізвище');
   if (!firstName) errors.push('Вкажіть ім\'я');
-  if (!personnelNumber) errors.push('Вкажіть табельний номер');
   const isNew = employeeModalMode === 'new' || !getCurrentModalEmployee();
+  // Для нового сотрудника номер присваивает система, для существующего он уже есть
+  if (!isNew && !personnelNumber) errors.push('Відсутній табельний номер');
   const excludeId = isNew ? null : currentModalEmployeeId;
   if (personnelNumber && employees.some(e => e.id !== excludeId && String(e.personnelNumber) === personnelNumber)) {
     errors.push('Табельний номер уже зайнятий');
@@ -1385,6 +1471,7 @@ function initEmployeeActions() {
       `Разом із карткою буде видалено:\n` +
       `  • договір (${emp.contract?.number || '—'})\n` +
       `  • заяви (${(emp.applications || []).length} шт.)\n` +
+      `  • завантажені файли\n` +
       `  • пов'язані накази\n\n` +
       `Продовжити?`);
     if (!confirmed) return;
@@ -1493,40 +1580,50 @@ function initSaveHandlers() {
     try {
       if (isNew) {
         const maxId = employees.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
+        let assignedNumber = '';
         const emp = {
           id: null, // assigned by DB
           leaveBalance: { annual: 24, additional: 0, used: 0 },
           applications: [],
-          contract: { number: '', date: '', status: 'draft', kind: 'indefinite', text: null, signedFileName: null, signedFileData: null },
+          contract: { number: '', date: '', status: 'draft', kind: 'indefinite', text: null, signedFileName: null, signedFilePath: null },
           military: {}
         };
         readForm(emp);
         emp.applications.push({
           templateId: 'hire', templateName: 'Заява про прийняття на роботу',
           date: emp.hireDate || new Date().toISOString().slice(0, 10),
-          status: 'draft', text: null, signedFileName: null, signedFileData: null
+          status: 'draft', text: null, signedFileName: null, signedFilePath: null
         });
         if (USE_SUPABASE && typeof HRApi !== 'undefined') {
           await HRApi.saveEmployee(emp);
           const { employees: emps, orders: ords } = await HRApi.loadAll();
           employees.length = 0; employees.push(...emps);
           orders.length = 0; orders.push(...ords);
-          const inserted = employees.find(e => e.personnelNumber === personnelNumber);
-          if (inserted) { currentModalEmployeeId = inserted.id; syncHireOrder(inserted); await HRApi.saveOrder(orders.find(o => o.employeeId === inserted.id) || {}); }
+          const inserted = employees.find(e => e.id === emp.id);
+          if (inserted) { assignedNumber = inserted.personnelNumber; currentModalEmployeeId = inserted.id; syncHireOrder(inserted); await HRApi.saveOrder(orders.find(o => o.employeeId === inserted.id) || {}); }
         } else {
           emp.id = maxId + 1;
+          emp.personnelNumber = nextPersonnelNumberLocal();
+          assignedNumber = emp.personnelNumber;
           employees.push(emp);
           currentModalEmployeeId = emp.id;
           syncHireOrder(emp);
         }
         employeeModalMode = 'edit';
-        showToast('Співробітника додано');
+        showToast(assignedNumber ? `Співробітника додано. Табельний № ${assignedNumber}` : 'Співробітника додано');
       } else {
         const emp = getCurrentModalEmployee();
         if (!emp) return;
         readForm(emp);
         if (USE_SUPABASE && typeof HRApi !== 'undefined') {
           await HRApi.saveEmployee(emp);
+          // Заменили скан договора — старый файл теперь можно удалить из Storage
+          if (emp.contract && emp.contract._replacedPath) {
+            if (emp.contract._replacedPath !== emp.contract.signedFilePath) {
+              await HRApi.deleteFile(emp.contract._replacedPath);
+            }
+            delete emp.contract._replacedPath;
+          }
         }
         syncHireOrder(emp);
         if (USE_SUPABASE && typeof HRApi !== 'undefined') {
