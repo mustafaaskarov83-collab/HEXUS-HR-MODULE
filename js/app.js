@@ -116,6 +116,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     initContractUI,
     initApplicationsUI,
     initOrdersJournal,
+    initApplicationsJournal, // <-- Добавлен новый раздел
     initEmployeeActions,
     initSaveHandlers
   ];
@@ -188,7 +189,8 @@ function initNavigation() {
     reports: ['Звіти для ТЦК', 'Списки заброньованих, мобілізованих, військовозобов\'язаних'],
     legislation: ['Законодавство України', 'Офіційні тексти ВРУ · моніторинг змін · норми для HR'],
     contracts: ['Трудові договори', 'Журнал договорів · номери · статуси · підписані файли'],
-    orders: ['Накази', 'Накази про прийняття та кадрові накази · автонумерація']
+    orders: ['Накази', 'Накази про прийняття та кадрові накази · автонумерація'],
+    applications: ['Заяви', 'Журнал усіх заяв співробітників'] // <-- Добавлен заголовок
   };
   navItems.forEach(item => {
     item.addEventListener('click', (e) => {
@@ -625,7 +627,7 @@ function initImport() {
         saveToStorage();
         renderEmployeesTable(employees);
         initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
-        renderContractsJournal(); renderOrdersJournal(); updateStats();
+        renderContractsJournal(); renderOrdersJournal(); renderApplicationsJournal(); updateStats();
         close();
         showToast(`Імпортовано: ${added}`);
       } else {
@@ -968,6 +970,7 @@ function initApplicationsUI() {
       }
     }
     renderEmployeeApplications(emp);
+    renderApplicationsJournal(); // <-- Обновляем общий журнал
     const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
     editingAppId = null;
     saveToStorage();
@@ -1050,6 +1053,156 @@ function openApplicationForEdit(emp, app) {
   showAppSignedUI(app);
 }
 
+// -------------------- Applications Journal (NEW) --------------------
+function initApplicationsJournal() {
+  renderApplicationsJournal();
+}
+
+function renderApplicationsJournal() {
+  const container = document.getElementById('applications-content');
+  if (!container) return;
+
+  // Собираем все заявки со всех сотрудников в один список
+  let allApps = [];
+  employees.forEach(emp => {
+    (emp.applications || []).forEach(app => {
+      allApps.push({
+        ...app,
+        empId: emp.id,
+        empName: emp.fullName,
+        personnelNumber: emp.personnelNumber
+      });
+    });
+  });
+
+  // Сортируем по дате (сначала новые)
+  allApps.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  let html = `
+    <div class="stats-grid" style="margin-bottom:18px">
+      <div class="stat-card">
+        <div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></div>
+        <div><div class="stat-value">${allApps.length}</div><div class="stat-label">Усього заяв</div></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg></div>
+        <div><div class="stat-value">${allApps.filter(a => a.status === 'signed' || a.status === 'approved').length}</div><div class="stat-label">Підписані / Задоволені</div></div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-icon amber"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></div>
+        <div><div class="stat-value">${allApps.filter(a => a.status === 'draft' || a.status === 'ready').length}</div><div class="stat-label">Чернетки / До підпису</div></div>
+      </div>
+    </div>
+
+    <div class="filters-bar">
+      <select id="filter-app-status">
+        <option value="">Всі статуси</option>
+        <option value="draft">Чернетка</option>
+        <option value="ready">Готова до підпису</option>
+        <option value="signed">Підписана</option>
+        <option value="approved">Задоволена</option>
+        <option value="rejected">Відхилена</option>
+      </select>
+      <input type="text" id="filter-app-search" placeholder="Пошук: ПІБ, тип заяви..." style="padding:8px 12px;border:1px solid var(--border);border-radius:8px;min-width:220px;font-size:13px">
+      <span class="filter-count" id="apps-filter-count">Показано: ${allApps.length}</span>
+    </div>
+
+    <div class="table-card">
+      <div class="table-header">
+        <h3>Журнал заяв</h3>
+        <button class="btn btn-secondary btn-sm" onclick="renderApplicationsJournal()">Оновити</button>
+      </div>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Дата</th>
+            <th>Співробітник</th>
+            <th>Тип заяви</th>
+            <th>Статус</th>
+            <th>Файл</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="apps-journal-tbody"></tbody>
+      </table>
+    </div>
+  `;
+
+  container.innerHTML = html;
+
+  const tbody = document.getElementById('apps-journal-tbody');
+  const statusFilter = document.getElementById('filter-app-status');
+  const searchFilter = document.getElementById('filter-app-search');
+
+  const statusMap = {
+    draft: 'Чернетка', ready: 'До підпису', signed: 'Підписана',
+    approved: 'Задоволена', rejected: 'Відхилена'
+  };
+  const statusClass = {
+    draft: 'tag-gray', ready: 'tag-amber', signed: 'tag-blue',
+    approved: 'tag-green', rejected: 'tag-red'
+  };
+
+  function paint(list) {
+    tbody.innerHTML = '';
+    if (!list.length) {
+      tbody.innerHTML = `<tr><td colspan="6"><div class="empty-state"><h3>Заяв не знайдено</h3><p>Спробуйте змінити фільтри</p></div></td></tr>`;
+      return;
+    }
+
+    list.forEach(app => {
+      const tr = document.createElement('tr');
+      
+      // Клик по строке открывает карточку сотрудника на вкладке "Заяви"
+      tr.onclick = () => {
+        openEmployeeModal(app.empId);
+        const tab = document.querySelector('.tab[data-tab="applications"]');
+        if (tab) tab.click();
+      };
+      tr.style.cursor = 'pointer';
+
+      tr.innerHTML = `
+        <td>${app.date ? formatDate(app.date) : '—'}</td>
+        <td>
+          <div class="emp-name">${app.empName}</div>
+          <div class="emp-meta">Таб. № ${app.personnelNumber}</div>
+        </td>
+        <td>${app.templateName || app.templateId}</td>
+        <td><span class="tag ${statusClass[app.status] || 'tag-gray'}">${statusMap[app.status] || app.status}</span></td>
+        <td>${app.signedFileName ? `<span class="tag tag-blue">${app.signedFileName}</span>` : '—'}</td>
+        <td>
+          <button class="btn-icon" title="Відкрити картку">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </td>
+      `;
+      tbody.appendChild(tr);
+    });
+    const cnt = document.getElementById('apps-filter-count'); 
+    if (cnt) cnt.textContent = `Показано: ${list.length} з ${allApps.length}`;
+  }
+
+  function apply() {
+    let list = [...allApps];
+    const st = statusFilter?.value;
+    const q = (searchFilter?.value || '').toLowerCase().trim();
+    
+    if (st) list = list.filter(a => a.status === st);
+    if (q) {
+      list = list.filter(a =>
+        a.empName.toLowerCase().includes(q) ||
+        String(a.personnelNumber).includes(q) ||
+        (a.templateName || '').toLowerCase().includes(q)
+      );
+    }
+    paint(list);
+  }
+
+  statusFilter?.addEventListener('change', apply);
+  searchFilter?.addEventListener('input', apply);
+  paint(allApps);
+}
+
 // -------------------- Validation --------------------
 function validateEmployeeForm() {
   const errors = [];
@@ -1119,7 +1272,7 @@ function initEmployeeActions() {
       document.getElementById('employee-modal')?.classList.remove('open');
       renderEmployeesTable(employees);
       initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
-      renderContractsJournal(); renderOrdersJournal(); updateStats();
+      renderContractsJournal(); renderOrdersJournal(); renderApplicationsJournal(); updateStats();
       saveToStorage();
       showToast(`Видалено: ${emp.fullName}`);
     } catch (err) {
@@ -1254,7 +1407,7 @@ function initSaveHandlers() {
       }
       renderEmployeesTable(employees);
       initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
-      renderContractsJournal(); renderOrdersJournal(); updateStats();
+      renderContractsJournal(); renderOrdersJournal(); renderApplicationsJournal(); updateStats();
       saveToStorage();
       document.getElementById('employee-modal')?.classList.remove('open');
     } catch (err) {
@@ -1299,3 +1452,4 @@ window.openNewEmployeeModal = openNewEmployeeModal;
 window.showToast = showToast;
 window.renderContractsJournal = renderContractsJournal;
 window.renderOrdersJournal = renderOrdersJournal;
+window.renderApplicationsJournal = renderApplicationsJournal;
