@@ -9,8 +9,55 @@ let pendingImport = [];
 let editingAppId = null;
 let USE_SUPABASE = true;
 
-const CURRENT_USER = { name: 'Анна Коваль', role: 'hr_admin' };
+// Роль берётся из таблицы hr_profiles (после входа). Это только для интерфейса:
+// реальный доступ к данным ограничивают политики RLS в базе.
+let CURRENT_USER = { name: '', email: '', role: null };
 function isHrAdmin() { return CURRENT_USER.role === 'hr_admin'; }
+
+const ROLE_LABELS = { hr_admin: 'HR-адміністратор' };
+
+/** Загрузить профиль вошедшего пользователя. false — профиля нет (доступа нет). */
+async function loadCurrentProfile(session) {
+  try {
+    const { data, error } = await supabaseClient
+      .from('hr_profiles')
+      .select('role, full_name')
+      .eq('user_id', session.user.id)
+      .maybeSingle();
+    if (error || !data) {
+      if (error) console.error('[NEXUS HR] profile load failed:', error);
+      return false;
+    }
+    CURRENT_USER = {
+      name: data.full_name || session.user.email || '',
+      email: session.user.email || '',
+      role: data.role
+    };
+    // Блок пользователя в сайдбаре
+    const nameEl = document.querySelector('.sidebar-footer .user-name');
+    const roleEl = document.querySelector('.sidebar-footer .user-role');
+    const avatarEl = document.querySelector('.sidebar-footer .avatar');
+    if (nameEl) nameEl.textContent = CURRENT_USER.name;
+    if (roleEl) roleEl.textContent = ROLE_LABELS[CURRENT_USER.role] || CURRENT_USER.role;
+    if (avatarEl) avatarEl.textContent = (CURRENT_USER.name || '?').trim().slice(0, 2).toUpperCase();
+    return true;
+  } catch (err) {
+    console.error('[NEXUS HR] profile load exception:', err);
+    return false;
+  }
+}
+
+/** Вошёл пользователь без профиля: выходим и показываем экран входа с пояснением */
+async function showNoAccess() {
+  await supabaseClient.auth.signOut();
+  const loginScreen = document.getElementById('login-screen');
+  const loginError = document.getElementById('login-error');
+  if (loginScreen) loginScreen.style.display = 'flex';
+  if (loginError) {
+    loginError.textContent = 'У вашого облікового запису немає доступу до HR-модуля. Зверніться до адміністратора.';
+    loginError.style.display = 'block';
+  }
+}
 
 // =====================================================
 // Authentication (Supabase Auth)
@@ -143,6 +190,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   const { data: { session } } = await supabaseClient.auth.getSession();
   if (!session) return;
+
+  if (!(await loadCurrentProfile(session))) {
+    await showNoAccess();
+    return;
+  }
 
   await bootstrapData();
 
