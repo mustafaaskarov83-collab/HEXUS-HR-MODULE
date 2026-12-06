@@ -396,11 +396,39 @@ const HRApi = {
 
   /** Массовый импорт из Excel (для пачки сотрудников) */
   async bulkImport(rows) {
-    let added = 0;
+    const result = { added: 0, skipped: 0, failed: 0, ordersAdded: 0, errors: [] };
+
+    // Read current keys once. Existing rows are never overwritten by an import.
+    const { data: existingEmployees, error: employeesError } = await supabaseClient
+      .from('hr_employees')
+      .select('id, personnel_number, tax_id');
+    if (employeesError) throw employeesError;
+    const existingPersonnel = new Set((existingEmployees || []).map(r => String(r.personnel_number || '').trim()).filter(Boolean));
+    const existingTaxIds = new Set((existingEmployees || []).map(r => String(r.tax_id || '').trim()).filter(Boolean));
+
+    const { data: existingOrders, error: ordersError } = await supabaseClient
+      .from('hr_orders')
+      .select('number');
+    if (ordersError) throw ordersError;
+    const orderNumbers = new Set((existingOrders || []).map(r => String(r.number || '').trim().toLowerCase()).filter(Boolean));
+
     for (const row of rows) {
+      const personnelNumber = String(row.personnelNumber || '').trim();
+      const taxId = String(row.taxId || '').trim();
+      if ((personnelNumber && existingPersonnel.has(personnelNumber)) ||
+          (!personnelNumber && taxId && existingTaxIds.has(taxId))) {
+        result.skipped++;
+        continue;
+      }
+      if (!row.lastName || !row.firstName) {
+        result.failed++;
+        result.errors.push('Пропущено запис без прізвища або імені');
+        continue;
+      }
+
       const emp = {
         id: null,
-        personnelNumber: row.personnelNumber,
+        personnelNumber,
         lastName: row.lastName,
         firstName: row.firstName,
         middleName: row.middleName || '',
@@ -412,7 +440,7 @@ const HRApi = {
         passportNumber: row.passportNumber || '',
         passportDate: row.passportDate || '',
         passportIssuedBy: row.passportIssuedBy || '',
-        taxId: row.taxId || '',
+        taxId: taxId,
         status: row.status || 'active',
         isVpl: !!row.isVpl,
         position: row.position || '',
@@ -445,7 +473,7 @@ const HRApi = {
           leaveDays: 0
         }],
         contract: {
-          number: '', // присваивает триггер БД
+          number: '',
           date: row.hireDate || '',
           status: 'draft',
           kind: 'indefinite',
@@ -454,14 +482,36 @@ const HRApi = {
           signedFilePath: null
         }
       };
+
       try {
         await this.saveEmployee(emp);
-        added++;
-      } catch (e) {
-        console.error('[NEXUS HR] import row failed:', row.personnelNumber, e);
+        result.added++;
+        if (personnelNumber) existingPersonnel.add(personnelNumber);
+        if (taxId) existingTaxIds.add(taxId);
+
+        const orderNumber = String(row.orderNumber || '').trim();
+        if ((orderNumber || row.orderDate) && (!orderNumber || !orderNumbers.has(orderNumber.toLowerCase()))) {
+          await this.saveOrder({
+            number: orderNumber,
+            date: row.orderDate || row.hireDate || '',
+            type: 'hire',
+            typeLabel: 'Про прийняття на роботу',
+            employeeId: emp.id,
+            employeeName: emp.fullName,
+            position: emp.position || '',
+            department: emp.department || '',
+            status: 'active'
+          });
+          result.ordersAdded++;
+          if (orderNumber) orderNumbers.add(orderNumber.toLowerCase());
+        }
+      } catch (error) {
+        result.failed++;
+        result.errors.push((personnelNumber || taxId || emp.fullName) + ': ' + (error.message || error));
+        console.error('[NEXUS HR] import row failed:', personnelNumber || taxId, error);
       }
     }
-    return added;
+    return result;
   },
 
   /** Проверка соединения при старте */
