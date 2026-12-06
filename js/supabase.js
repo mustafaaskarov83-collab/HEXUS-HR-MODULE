@@ -273,14 +273,28 @@ const HRApi = {
       if (error) throw error;
     }
 
-    // Контракт — 1 на сотрудника: delete + insert
-    await supabaseClient.from('hr_contracts').delete().eq('employee_id', dbId);
-    if (emp.contract && emp.contract.number) {
-      const { error: cErr } = await supabaseClient.from('hr_contracts').insert({
-        employee_id: dbId,
-        ...contractToDb(emp.contract)
-      });
-      if (cErr) throw cErr;
+    // Контракт — 1 на сотрудника. Обновляем на месте (delete+insert терял бы договор,
+    // если вставка не пройдёт, например при дубле номера). Пустой номер присваивает триггер БД.
+    if (emp.contract) {
+      const { data: existing, error: exErr } = await supabaseClient
+        .from('hr_contracts')
+        .select('id')
+        .eq('employee_id', dbId)
+        .limit(1);
+      if (exErr) throw exErr;
+      const cPayload = contractToDb(emp.contract);
+      if (existing && existing.length) {
+        const { error: cErr } = await supabaseClient
+          .from('hr_contracts')
+          .update(cPayload)
+          .eq('id', existing[0].id);
+        if (cErr) throw cErr;
+      } else {
+        const { error: cErr } = await supabaseClient
+          .from('hr_contracts')
+          .insert({ employee_id: dbId, ...cPayload });
+        if (cErr) throw cErr;
+      }
     }
 
     // Заявки — delete + insert (просто и надёжно)
@@ -431,7 +445,7 @@ const HRApi = {
           leaveDays: 0
         }],
         contract: {
-          number: typeof nextContractNumber === 'function' ? nextContractNumber() : '',
+          number: '', // присваивает триггер БД
           date: row.hireDate || '',
           status: 'draft',
           kind: 'indefinite',

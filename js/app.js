@@ -221,6 +221,69 @@ function nextPersonnelNumberLocal() {
   }, 0);
   return String(max + 1);
 }
+// Подсказка следующего номера договора (ТД-ГГГГ-NNNN) по реальным данным, а не по счётчику из data.js.
+// Окончательный номер при пустом поле присваивает триггер БД.
+function suggestNextContractNumber() {
+  const y = new Date().getFullYear();
+  const re = new RegExp('^ТД-' + y + '-(\\d+)$');
+  const max = employees.reduce((m, e) => {
+    const mm = re.exec(String(e.contract?.number || '').trim());
+    return mm ? Math.max(m, parseInt(mm[1], 10)) : m;
+  }, 0);
+  return `ТД-${y}-${String(max + 1).padStart(4, '0')}`;
+}
+// Подсказка следующего номера приказа в системном формате Н-ГГГГ-NNNN.
+// Номера в других форматах (например «1/260615») в расчёт не берутся.
+function suggestNextOrderNumber() {
+  const y = new Date().getFullYear();
+  const re = new RegExp('^Н-' + y + '-(\\d+)$');
+  let max = 0;
+  const consider = (num) => {
+    const mm = re.exec(String(num || '').trim());
+    if (mm) max = Math.max(max, parseInt(mm[1], 10));
+  };
+  employees.forEach(e => consider(e.orderNumber));
+  orders.forEach(o => consider(o.number));
+  return `Н-${y}-${String(max + 1).padStart(4, '0')}`;
+}
+
+// Фильтр отделов строится из реальных данных (коды нормализуются: пробелы по краям и двойные)
+function normDept(code) { return String(code || '').replace(/\s+/g, ' ').trim(); }
+function refreshDepartmentFilter() {
+  const sel = document.getElementById('filter-department');
+  if (!sel) return;
+  const groups = new Map();
+  employees.forEach(e => {
+    const code = normDept(e.departmentCode);
+    if (!code) return;
+    if (!groups.has(code)) groups.set(code, { count: 0, names: {} });
+    const g = groups.get(code);
+    g.count++;
+    const n = String(e.department || '').trim();
+    if (n) g.names[n] = (g.names[n] || 0) + 1;
+  });
+  const items = [...groups.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0], 'uk'))
+    .map(([code, g]) => {
+      const name = Object.keys(g.names).sort((x, y) => g.names[y] - g.names[x])[0] || '';
+      return { code, label: `${code}${name ? ' — ' + name : ''} (${g.count})` };
+    });
+  const signature = items.map(i => i.code + '|' + i.label).join('||');
+  if (sel.dataset.sig === signature) return;
+  const current = sel.value;
+  sel.innerHTML = '';
+  const all = document.createElement('option');
+  all.value = ''; all.textContent = 'Всі відділи';
+  sel.appendChild(all);
+  items.forEach(i => {
+    const opt = document.createElement('option');
+    opt.value = i.code; opt.textContent = i.label;
+    sel.appendChild(opt);
+  });
+  sel.dataset.sig = signature;
+  if (current && items.some(i => i.code === current)) sel.value = current;
+}
+
 // Поле табельного номера всегда только для чтения
 function lockPersonnelNumberField(isNew) {
   const el = document.getElementById('f-personnel-number');
@@ -316,6 +379,7 @@ function initEmployeesTable() { renderEmployeesTable(employees); }
 function renderEmployeesTable(data) {
   const tbody = document.getElementById('employees-tbody');
   if (!tbody) return;
+  refreshDepartmentFilter();
   tbody.innerHTML = '';
   if (data.length === 0) {
     tbody.innerHTML = `<tr><td colspan="7"><div class="empty-state"><h3>Нічого не знайдено</h3><p>Спробуйте змінити фільтри або пошуковий запит</p></div></td></tr>`;
@@ -524,7 +588,7 @@ function initFilters() {
     const status = statusFilter?.value, dept = deptFilter?.value, military = militaryFilter?.value;
     const search = (searchInput?.value || '').toLowerCase().trim();
     if (status) filtered = filtered.filter(e => e.status === status);
-    if (dept) filtered = filtered.filter(e => e.departmentCode === dept);
+    if (dept) filtered = filtered.filter(e => normDept(e.departmentCode) === dept);
     if (military === 'reserved') filtered = filtered.filter(e => e.military?.isReserved);
     if (military === 'mobilized') filtered = filtered.filter(e => e.military?.isMobilized);
     if (military === 'liable') filtered = filtered.filter(e => e.military?.isRegistered);
@@ -558,7 +622,7 @@ function initModal() {
   document.getElementById('btn-add')?.addEventListener('click', () => openNewEmployeeModal());
   document.getElementById('btn-gen-order-num')?.addEventListener('click', () => {
     const input = document.getElementById('f-order-number');
-    if (input) input.value = nextOrderNumber();
+    if (input) input.value = suggestNextOrderNumber();
   });
 }
 
@@ -580,11 +644,12 @@ function openNewEmployeeModal() {
   const vpl = document.getElementById('f-is-vpl'); if (vpl) vpl.checked = false;
   const today = new Date().toISOString().slice(0, 10);
   setVal('f-order-date', today); setVal('f-hire-date', today);
-  setVal('f-order-number', nextOrderNumber());
+  setVal('f-order-number', suggestNextOrderNumber());
   setVal('f-contract-date', today);
   setVal('f-personnel-number', '');
   lockPersonnelNumberField(true);
-  setVal('f-contract-number', typeof nextContractNumber === 'function' ? nextContractNumber() : '');
+  // Номер договора оставляем пустым: его присвоит база при сохранении (кнопка «Авто» подставляет подсказку)
+  setVal('f-contract-number', '');
   const profileAvatar = document.getElementById('modal-avatar');
   if (profileAvatar) { profileAvatar.style.background = '#94a3b8'; profileAvatar.textContent = '+'; }
   document.getElementById('modal-fullname')?.replaceChildren(document.createTextNode('Новий співробітник'));
@@ -864,7 +929,7 @@ function handleImportFile(file) {
 function initContractUI() {
   document.getElementById('btn-gen-contract-num')?.addEventListener('click', () => {
     const input = document.getElementById('f-contract-number');
-    if (input) input.value = nextContractNumber();
+    if (input) input.value = suggestNextContractNumber();
   });
   document.getElementById('btn-fill-contract-template')?.addEventListener('click', () => {
     const emp = getCurrentModalEmployee();
@@ -1438,6 +1503,10 @@ function validateEmployeeForm() {
   if (orderNumber && typeof isOrderNumberUnique === 'function' && !isOrderNumberUnique(orderNumber, excludeId)) {
     errors.push('Номер наказу вже використовується');
   }
+  const contractNumber = (document.getElementById('f-contract-number')?.value || '').trim().toLowerCase();
+  if (contractNumber && employees.some(e => e.id !== excludeId && String(e.contract?.number || '').trim().toLowerCase() === contractNumber)) {
+    errors.push('Номер договору вже використовується');
+  }
   const phone = (document.getElementById('f-phone')?.value || '').trim();
   if (phone && !/^\+?[\d\s\-\(\)]{10,18}$/.test(phone)) errors.push('Невірний формат телефону');
   const email = (document.getElementById('f-email')?.value || '').trim();
@@ -1572,8 +1641,6 @@ function initSaveHandlers() {
       ord.employeeName = emp.fullName;
       ord.position = emp.position || '';
       ord.department = emp.department || '';
-      const m = String(emp.orderNumber).match(/(\d+)\s*$/);
-      if (m) orderSequence = Math.max(orderSequence, parseInt(m[1], 10));
     };
 
     setSavingState(true);
@@ -1638,7 +1705,12 @@ function initSaveHandlers() {
       saveToStorage();
       document.getElementById('employee-modal')?.classList.remove('open');
     } catch (err) {
-      console.error(err); showToast('Помилка збереження: ' + (err.message || err), 'error');
+      console.error(err);
+      const raw = String(err && (err.message || err.details) || err);
+      let msg = 'Помилка збереження: ' + raw;
+      if (raw.includes('hr_contracts_number_key')) msg = 'Номер договору вже використовується — вкажіть інший або залиште поле порожнім';
+      else if (raw.includes('hr_employees_personnel_number_key')) msg = 'Такий табельний номер уже існує';
+      showToast(msg, 'error');
     } finally {
       setSavingState(false);
     }
@@ -1655,7 +1727,7 @@ function renderOrdersJournal() {
     <div class="stats-grid" style="margin-bottom:16px">
       <div class="stat-card"><div class="stat-icon blue"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/></svg></div><div><div class="stat-value">${list.length}</div><div class="stat-label">Усього</div></div></div>
       <div class="stat-card"><div class="stat-icon green"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/></svg></div><div><div class="stat-value">${hireCount}</div><div class="stat-label">Про прийняття</div></div></div>
-      <div class="stat-card"><div class="stat-icon indigo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/></svg></div><div><div class="stat-value">${typeof orderSequence !== 'undefined' ? orderSequence : '—'}</div><div class="stat-label">Лічильник</div></div></div>
+      <div class="stat-card"><div class="stat-icon indigo"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 11 12 14 22 4"/></svg></div><div><div class="stat-value" style="font-size:20px">${suggestNextOrderNumber()}</div><div class="stat-label">Наступний номер</div></div></div>
     </div>
     <div class="table-card"><div class="table-header"><h3>Журнал наказів</h3><button class="btn btn-primary btn-sm" onclick="openNewEmployeeModal()">+ Новий / наказ</button></div>
       <table class="data-table"><thead><tr><th>№</th><th>Дата</th><th>Тип</th><th>Співробітник</th><th>Посада</th><th>Відділ</th><th>Статус</th><th></th></tr></thead><tbody id="orders-tbody"></tbody></table>

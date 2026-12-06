@@ -17,6 +17,7 @@
   --danger-bg: #fee2e2;
   --info: #0284c7;
   --text: #0f172a;
+  --text-primary: #0f172a;
   --text-secondary: #334155;
   --text-muted: #64748b;
   --border: #e2e8f0;
@@ -245,6 +246,7 @@ body {
   white-space: nowrap;
   line-height: 1.2;
 }
+.btn:disabled { opacity: 0.6; cursor: not-allowed; }
 .btn-primary {
   background: var(--primary);
   color: white;
@@ -338,6 +340,7 @@ body {
   font-size: 13px;
   color: var(--text);
   min-width: 150px;
+  max-width: 320px;
   outline: none;
 }
 .filters-bar select:focus {
@@ -592,6 +595,16 @@ body {
   border-color: var(--primary);
   box-shadow: 0 0 0 3px rgba(37,99,235,0.1);
 }
+/* Поля только для чтения (например, табельный номер) */
+.form-group input[readonly] {
+  background: #f1f5f9;
+  color: var(--text-secondary);
+  cursor: not-allowed;
+}
+.form-group input[readonly]:focus {
+  border-color: var(--border);
+  box-shadow: none;
+}
 .checkbox-group label {
   display: flex;
   align-items: center;
@@ -696,8 +709,10 @@ body {
   gap: 10px;
   animation: slideIn 0.25s ease;
   min-width: 280px;
+  max-width: 460px;
 }
 .toast.success { background: #166534; }
+.toast.error { background: #b91c1c; }
 @keyframes slideIn {
   from { opacity: 0; transform: translateY(12px); }
   to { opacity: 1; transform: translateY(0); }
@@ -758,87 +773,9 @@ body {
   background: #fee2e2;
   color: #991b1b;
 }
+
 /* =====================================================
-   AUTHENTICATION
-   ===================================================== */
-.login-container {
-  position: fixed;
-  top: 0;
-  left: 0;
-  width: 100%;
-  height: 100%;
-  background-color: rgba(15, 23, 42, 0.7);
-  backdrop-filter: blur(8px);
-  display: flex;
-  justify-content: center;
-  align-items: center;
-  z-index: 99999;
-}
-
-.login-box {
-  background: white;
-  padding: 40px;
-  border-radius: 12px;
-  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.2);
-  width: 100%;
-  max-width: 400px;
-}
-
-.login-box h2 {
-  margin-top: 0;
-  margin-bottom: 8px;
-  text-align: center;
-  font-size: 22px;
-  color: var(--text-primary);
-}
-
-.login-box p {
-  text-align: center;
-  color: var(--text-muted);
-  margin-bottom: 24px;
-  font-size: 13.5px;
-}
-
-.login-box .form-group {
-  margin-bottom: 16px;
-}
-
-.login-box .form-group label {
-  display: block;
-  margin-bottom: 6px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text-secondary);
-}
-
-.login-box .form-group input {
-  width: 100%;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  font-size: 14px;
-  font-family: inherit;
-  transition: border-color 0.15s;
-}
-
-.login-box .form-group input:focus {
-  outline: none;
-  border-color: var(--primary);
-  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.1);
-}
-
-.login-error {
-  color: #b91c1c;
-  background-color: #fee2e2;
-  border: 1px solid #fecaca;
-  padding: 10px;
-  border-radius: 8px;
-  margin-top: 16px;
-  font-size: 13px;
-  text-align: center;
-}
-/* =====================================================
-   AUTHENTICATION (Экран входа)
+   AUTHENTICATION (экран входа)
    ===================================================== */
 .login-container {
   position: fixed;
