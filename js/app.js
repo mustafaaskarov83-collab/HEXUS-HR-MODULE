@@ -960,7 +960,7 @@ function handleImportFile(file) {
         const lastName = textValue(get('Прізвище', 'lastname'));
         const firstName = textValue(get("Ім'я", 'Імя', 'Имя', 'firstname'));
         if (!lastName || !firstName) {
-          if (Object.values(raw).some(value => textValue(value) !== '')) errors.push('Рядок ' + (idx + 2) + ': немає Прізвища або Ім\\'я');
+          if (Object.values(raw).some(value => textValue(value) !== '')) errors.push('Рядок ' + (idx + 2) + ': немає Прізвища або Ім\'я');
           return;
         }
 
