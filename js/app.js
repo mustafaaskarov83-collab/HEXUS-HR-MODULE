@@ -1,5 +1,5 @@
 // =====================================================
-// NEXUS HR Module — Application Logic (v3, Supabase)
+// NEXUS HR Module — Application Logic (v4, Auth)
 // =====================================================
 
 // -------------------- State --------------------
@@ -7,10 +7,59 @@ let employeeModalMode = null;
 let currentModalEmployeeId = null;
 let pendingImport = [];
 let editingAppId = null;
-let USE_SUPABASE = true; // выключи при отладке без сети
+let USE_SUPABASE = true;
 
 const CURRENT_USER = { name: 'Анна Коваль', role: 'hr_admin' };
 function isHrAdmin() { return CURRENT_USER.role === 'hr_admin'; }
+
+// =====================================================
+// Authentication (Supabase Auth)
+// =====================================================
+function initAuth() {
+  const loginScreen = document.getElementById('login-screen');
+  const loginForm = document.getElementById('login-form');
+  const loginError = document.getElementById('login-error');
+
+  // Проверяем, есть ли активная сессия при загрузке
+  supabaseClient.auth.getSession().then(({ data: { session } }) => {
+    if (session) {
+      loginScreen.style.display = 'none';
+      console.log('[NEXUS HR] User authenticated:', session.user.email);
+    } else {
+      loginScreen.style.display = 'flex';
+      console.log('[NEXUS HR] No active session, showing login.');
+    }
+  });
+
+  // Обработка входа
+  loginForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const email = document.getElementById('login-email').value;
+    const password = document.getElementById('login-password').value;
+
+    loginError.style.display = 'none';
+    const submitBtn = loginForm.querySelector('button[type="submit"]');
+    submitBtn.disabled = true;
+    submitBtn.textContent = 'Вхід...';
+
+    const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
+
+    if (error) {
+      loginError.textContent = 'Невірний email або пароль.';
+      loginError.style.display = 'block';
+      submitBtn.disabled = false;
+      submitBtn.textContent = 'Увійти';
+    } else {
+      window.location.reload(); // Перезагружаем, чтобы загрузить данные
+    }
+  });
+
+  // Обработка выхода
+  document.getElementById('btn-logout')?.addEventListener('click', async () => {
+    await supabaseClient.auth.signOut();
+    window.location.reload();
+  });
+}
 
 // =====================================================
 // localStorage cache (офлайн-fallback)
@@ -76,7 +125,6 @@ async function bootstrapData() {
     const { employees: emps, orders: ords } = await HRApi.loadAll();
 
     if (emps.length === 0) {
-      // First run — seed from data.js
       console.log('[NEXUS HR] First run: seeding DB from data.js');
       await HRApi.seedFromData(employees, orders);
       const fresh = await HRApi.loadAll();
@@ -88,7 +136,7 @@ async function bootstrapData() {
       orders.length = 0; orders.push(...ords);
       console.log('[NEXUS HR] Loaded from Supabase:', emps.length, 'employees');
     }
-    saveToStorage(); // update cache
+    saveToStorage();
   } catch (err) {
     console.error('[NEXUS HR] Supabase load failed:', err);
     showToast('Немає зв\'язку з базою — працюємо на локальних даних', 'error');
@@ -97,6 +145,16 @@ async function bootstrapData() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
+  // СНАЧАЛА проверяем авторизацию
+  initAuth();
+
+  // Если пользователь не вошел, форма перекроет экран.
+  // Ждем 500мс, чтобы сессия успела провериться (Supabase делает это асинхронно)
+  await new Promise(r => setTimeout(r, 500));
+  
+  const { data: { session } } = await supabaseClient.auth.getSession();
+  if (!session) return; // Если нет сессии — дальше не грузим данные
+
   await bootstrapData();
 
   const boot = [
@@ -116,7 +174,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     initContractUI,
     initApplicationsUI,
     initOrdersJournal,
-    initApplicationsJournal, // <-- Добавлен новый раздел
+    initApplicationsJournal,
     initEmployeeActions,
     initSaveHandlers
   ];
@@ -190,7 +248,7 @@ function initNavigation() {
     legislation: ['Законодавство України', 'Офіційні тексти ВРУ · моніторинг змін · норми для HR'],
     contracts: ['Трудові договори', 'Журнал договорів · номери · статуси · підписані файли'],
     orders: ['Накази', 'Накази про прийняття та кадрові накази · автонумерація'],
-    applications: ['Заяви', 'Журнал усіх заяв співробітників'] // <-- Добавлен заголовок
+    applications: ['Заяви', 'Журнал усіх заяв співробітників']
   };
   navItems.forEach(item => {
     item.addEventListener('click', (e) => {
@@ -631,13 +689,11 @@ function initImport() {
         close();
         showToast(`Імпортовано: ${added}`);
       } else {
-        // local-only fallback
         let maxId = employees.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
         let added = 0;
         pendingImport.forEach(row => {
           if (employees.some(e => String(e.personnelNumber) === String(row.personnelNumber))) return;
           maxId += 1;
-          // ... (упрощённо: как в старой версии) — не критично для fallback
           added++;
         });
         saveToStorage(); close(); showToast(`Імпортовано: ${added}`);
@@ -961,7 +1017,6 @@ function initApplicationsUI() {
     if (USE_SUPABASE && typeof HRApi !== 'undefined') {
       try {
         await HRApi.saveEmployee(emp);
-        // Reload apps to get real dbIds
         const { employees: emps } = await HRApi.loadAll();
         const fresh = emps.find(e => e.id === emp.id);
         if (fresh) { emp.applications = fresh.applications; }
@@ -970,7 +1025,7 @@ function initApplicationsUI() {
       }
     }
     renderEmployeeApplications(emp);
-    renderApplicationsJournal(); // <-- Обновляем общий журнал
+    renderApplicationsJournal();
     const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
     editingAppId = null;
     saveToStorage();
@@ -1053,7 +1108,7 @@ function openApplicationForEdit(emp, app) {
   showAppSignedUI(app);
 }
 
-// -------------------- Applications Journal (NEW) --------------------
+// -------------------- Applications Journal --------------------
 function initApplicationsJournal() {
   renderApplicationsJournal();
 }
@@ -1062,7 +1117,6 @@ function renderApplicationsJournal() {
   const container = document.getElementById('applications-content');
   if (!container) return;
 
-  // Собираем все заявки со всех сотрудников в один список
   let allApps = [];
   employees.forEach(emp => {
     (emp.applications || []).forEach(app => {
@@ -1075,7 +1129,6 @@ function renderApplicationsJournal() {
     });
   });
 
-  // Сортируем по дате (сначала новые)
   allApps.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
 
   let html = `
@@ -1134,14 +1187,8 @@ function renderApplicationsJournal() {
   const statusFilter = document.getElementById('filter-app-status');
   const searchFilter = document.getElementById('filter-app-search');
 
-  const statusMap = {
-    draft: 'Чернетка', ready: 'До підпису', signed: 'Підписана',
-    approved: 'Задоволена', rejected: 'Відхилена'
-  };
-  const statusClass = {
-    draft: 'tag-gray', ready: 'tag-amber', signed: 'tag-blue',
-    approved: 'tag-green', rejected: 'tag-red'
-  };
+  const statusMap = { draft: 'Чернетка', ready: 'До підпису', signed: 'Підписана', approved: 'Задоволена', rejected: 'Відхилена' };
+  const statusClass = { draft: 'tag-gray', ready: 'tag-amber', signed: 'tag-blue', approved: 'tag-green', rejected: 'tag-red' };
 
   function paint(list) {
     tbody.innerHTML = '';
@@ -1152,8 +1199,6 @@ function renderApplicationsJournal() {
 
     list.forEach(app => {
       const tr = document.createElement('tr');
-      
-      // Клик по строке открывает карточку сотрудника на вкладке "Заяви"
       tr.onclick = () => {
         openEmployeeModal(app.empId);
         const tab = document.querySelector('.tab[data-tab="applications"]');
@@ -1377,7 +1422,6 @@ function initSaveHandlers() {
         });
         if (USE_SUPABASE && typeof HRApi !== 'undefined') {
           await HRApi.saveEmployee(emp);
-          // reload to get DB ids
           const { employees: emps, orders: ords } = await HRApi.loadAll();
           employees.length = 0; employees.push(...emps);
           orders.length = 0; orders.push(...ords);

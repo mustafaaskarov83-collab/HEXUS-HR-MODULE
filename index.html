@@ -11,6 +11,27 @@
   <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
 </head>
 <body>
+
+  <!-- LOGIN SCREEN -->
+  <div id="login-screen" class="login-container" style="display: none;">
+    <div class="login-box">
+      <h2>Вхід в NEXUS HR</h2>
+      <p>Будь ласка, авторизуйтеся для доступу до системи.</p>
+      <form id="login-form">
+        <div class="form-group">
+          <label for="login-email">Email</label>
+          <input type="email" id="login-email" placeholder="admin@nexus-hr.com" required>
+        </div>
+        <div class="form-group">
+          <label for="login-password">Пароль</label>
+          <input type="password" id="login-password" required>
+        </div>
+        <button type="submit" class="btn btn-primary" style="width:100%; margin-top:10px;">Увійти</button>
+      </form>
+      <div id="login-error" class="login-error" style="display:none;"></div>
+    </div>
+  </div>
+
   <div class="app">
     <!-- Sidebar -->
     <aside class="sidebar">
@@ -146,6 +167,9 @@
               <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
             </svg>
             Додати
+          </button>
+          <button class="btn btn-danger" id="btn-logout" title="Вийти з системи" style="margin-left: 10px;">
+            Вийти
           </button>
         </div>
       </header>
