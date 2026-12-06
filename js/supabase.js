@@ -4,7 +4,7 @@
 
 // ⚠️ ЗАМЕНИ НА СВОИ ЗНАЧЕНИЯ:
 // Supabase → Project Settings → API → Project URL / anon public key
-const SUPABASE_URL = 'https://aqifyvuqjaqhnptzjzmx.supabase.co/rest/v1/';
+const SUPABASE_URL = 'https://aqifyvuqjaqhnptzjzmx.supabase.co/';
 const SUPABASE_ANON_KEY = 'sb_publishable_TOAr6JsoH5gz7XLsKNGL-Q_PTp657Su';
 
 const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
