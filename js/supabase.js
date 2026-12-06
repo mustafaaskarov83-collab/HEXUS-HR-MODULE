@@ -401,7 +401,7 @@ const HRApi = {
     // Read current keys once. Existing rows are never overwritten by an import.
     const { data: existingEmployees, error: employeesError } = await supabaseClient
       .from('hr_employees')
-      .select('id, personnel_number, tax_id');
+      .select('id, personnel_number, tax_id, order_number, order_date, last_name, first_name, middle_name, position_title, department_name');
     if (employeesError) throw employeesError;
     const existingPersonnel = new Set((existingEmployees || []).map(r => String(r.personnel_number || '').trim()).filter(Boolean));
     const existingTaxIds = new Set((existingEmployees || []).map(r => String(r.tax_id || '').trim()).filter(Boolean));
@@ -415,9 +415,36 @@ const HRApi = {
     for (const row of rows) {
       const personnelNumber = String(row.personnelNumber || '').trim();
       const taxId = String(row.taxId || '').trim();
-      if ((personnelNumber && existingPersonnel.has(personnelNumber)) ||
-          (!personnelNumber && taxId && existingTaxIds.has(taxId))) {
+      const existingEmployee = (existingEmployees || []).find(r =>
+        (personnelNumber && String(r.personnel_number || '').trim() === personnelNumber) ||
+        (!personnelNumber && taxId && String(r.tax_id || '').trim() === taxId)
+      );
+      if (existingEmployee) {
         result.skipped++;
+        // A previous partial import may have saved the employee but not its order.
+        const existingOrderNumber = String(row.orderNumber || existingEmployee.order_number || '').trim();
+        const existingOrderDate = row.orderDate || existingEmployee.order_date || '';
+        if ((existingOrderNumber || existingOrderDate) && (!existingOrderNumber || !orderNumbers.has(existingOrderNumber.toLowerCase()))) {
+          try {
+            const generatedNumber = existingOrderNumber || nextOrderNumber();
+            await this.saveOrder({
+              number: generatedNumber,
+              date: existingOrderDate || row.hireDate || '',
+              type: 'hire',
+              typeLabel: 'Про прийняття на роботу',
+              employeeId: existingEmployee.id,
+              employeeName: [existingEmployee.last_name, existingEmployee.first_name, existingEmployee.middle_name].filter(Boolean).join(' '),
+              position: existingEmployee.position_title || row.position || '',
+              department: existingEmployee.department_name || row.department || '',
+              status: 'active'
+            });
+            result.ordersAdded++;
+            orderNumbers.add(generatedNumber.toLowerCase());
+          } catch (orderError) {
+            result.failed++;
+            result.errors.push('Наказ для ' + (personnelNumber || taxId) + ': ' + (orderError.message || orderError));
+          }
+        }
         continue;
       }
       if (!row.lastName || !row.firstName) {
@@ -426,6 +453,7 @@ const HRApi = {
         continue;
       }
 
+      const importedOrderNumber = String(row.orderNumber || (row.orderDate ? nextOrderNumber() : '')).trim();
       const emp = {
         id: null,
         personnelNumber,
@@ -452,7 +480,7 @@ const HRApi = {
         contractType: row.contractType || '',
         salary: row.salary || 0,
         hireDate: row.hireDate || '',
-        orderNumber: row.orderNumber || '',
+        orderNumber: importedOrderNumber,
         orderDate: row.orderDate || '',
         phone: row.phone || '',
         email: row.email || '',
@@ -489,7 +517,7 @@ const HRApi = {
         if (personnelNumber) existingPersonnel.add(personnelNumber);
         if (taxId) existingTaxIds.add(taxId);
 
-        const orderNumber = String(row.orderNumber || '').trim();
+        const orderNumber = importedOrderNumber;
         if ((orderNumber || row.orderDate) && (!orderNumber || !orderNumbers.has(orderNumber.toLowerCase()))) {
           await this.saveOrder({
             number: orderNumber,
