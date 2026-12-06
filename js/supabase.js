@@ -431,6 +431,19 @@ const HRApi = {
       const existingEmployee = personnelMatch || taxMatch;
       if (existingEmployee) {
         result.skipped++;
+        // Backfill a missing order date from the source workbook without overwriting existing dates.
+        if (!existingEmployee.order_date && row.orderDate) {
+          const { error: dateUpdateError } = await supabaseClient
+            .from('hr_employees')
+            .update({ order_date: row.orderDate })
+            .eq('id', existingEmployee.id);
+          if (dateUpdateError) {
+            result.failed++;
+            result.errors.push('Дата наказу для ' + (personnelNumber || taxId) + ': ' + dateUpdateError.message);
+            continue;
+          }
+          existingEmployee.order_date = row.orderDate;
+        }
         // A previous partial import may have saved the employee but not its order.
         const existingOrderNumber = String(row.orderNumber || existingEmployee.order_number || '').trim();
         const existingOrderDate = row.orderDate || existingEmployee.order_date || '';
