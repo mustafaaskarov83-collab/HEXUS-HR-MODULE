@@ -453,7 +453,7 @@ const HRApi = {
             const generatedNumber = existingOrderNumber || nextOrderNumber();
             await this.saveOrder({
               number: generatedNumber,
-              date: existingOrderDate || row.hireDate || '',
+              date: existingOrderDate || null,
               type: 'hire',
               typeLabel: 'Про прийняття на роботу',
               employeeId: existingEmployee.id,
@@ -546,7 +546,7 @@ const HRApi = {
         if ((orderNumber || row.orderDate) && !orderKeys.has(orderKey)) {
           await this.saveOrder({
             number: orderNumber,
-            date: row.orderDate || row.hireDate || '',
+            date: row.orderDate || null,
             type: 'hire',
             typeLabel: 'Про прийняття на роботу',
             employeeId: emp.id,
