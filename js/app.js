@@ -1,5 +1,5 @@
 // =====================================================
-// NEXUS HR Module — Application Logic (v4, Auth)
+// NEXUS HR Module — Application Logic (v5, Leave Logic)
 // =====================================================
 
 // -------------------- State --------------------
@@ -20,7 +20,6 @@ function initAuth() {
   const loginForm = document.getElementById('login-form');
   const loginError = document.getElementById('login-error');
 
-  // Проверяем, есть ли активная сессия при загрузке
   supabaseClient.auth.getSession().then(({ data: { session } }) => {
     if (session) {
       loginScreen.style.display = 'none';
@@ -31,7 +30,6 @@ function initAuth() {
     }
   });
 
-  // Обработка входа
   loginForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const email = document.getElementById('login-email').value;
@@ -50,11 +48,10 @@ function initAuth() {
       submitBtn.disabled = false;
       submitBtn.textContent = 'Увійти';
     } else {
-      window.location.reload(); // Перезагружаем, чтобы загрузить данные
+      window.location.reload();
     }
   });
 
-  // Обработка выхода
   document.getElementById('btn-logout')?.addEventListener('click', async () => {
     await supabaseClient.auth.signOut();
     window.location.reload();
@@ -145,15 +142,11 @@ async function bootstrapData() {
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  // СНАЧАЛА проверяем авторизацию
   initAuth();
-
-  // Если пользователь не вошел, форма перекроет экран.
-  // Ждем 500мс, чтобы сессия успела провериться (Supabase делает это асинхронно)
   await new Promise(r => setTimeout(r, 500));
   
   const { data: { session } } = await supabaseClient.auth.getSession();
-  if (!session) return; // Если нет сессии — дальше не грузим данные
+  if (!session) return;
 
   await bootstrapData();
 
@@ -232,6 +225,16 @@ function setSavingState(isSaving) {
   btn.disabled = isSaving;
   btn.dataset.label = btn.dataset.label || btn.textContent;
   btn.textContent = isSaving ? 'Збереження…' : btn.dataset.label;
+}
+
+// Считаем дни отпуска
+function calculateLeaveDays(start, end) {
+  if (!start || !end) return 0;
+  const d1 = new Date(start);
+  const d2 = new Date(end);
+  if (isNaN(d1) || isNaN(d2) || d2 < d1) return 0;
+  const diffTime = Math.abs(d2 - d1);
+  return Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
 }
 
 // -------------------- Navigation --------------------
@@ -973,6 +976,19 @@ function initApplicationsUI() {
       sel.appendChild(og);
     });
   }
+
+  // Слушатели для автоподсчета дней отпуска
+  ['f-app-leave-start', 'f-app-leave-end'].forEach(id => {
+    document.getElementById(id)?.addEventListener('change', () => {
+      const start = document.getElementById('f-app-leave-start')?.value;
+      const end = document.getElementById('f-app-leave-end')?.value;
+      const daysInput = document.getElementById('f-app-leave-days');
+      if (daysInput) {
+        daysInput.value = calculateLeaveDays(start, end);
+      }
+    });
+  });
+
   document.getElementById('btn-create-application')?.addEventListener('click', () => {
     const emp = getCurrentModalEmployee(); if (!emp) { showToast('Спочатку збережіть', 'error'); return; }
     const tid = document.getElementById('f-app-template')?.value;
@@ -980,9 +996,19 @@ function initApplicationsUI() {
     const tpl = APPLICATION_TEMPLATES.find(t => t.id === tid);
     const today = new Date().toISOString().slice(0, 10);
     editingAppId = null;
+    
+    // Сброс полей отпуска
+    const isLeave = tid.startsWith('leave_');
+    const leaveBlock = document.getElementById('leave-details-block');
+    if (leaveBlock) leaveBlock.style.display = isLeave ? 'block' : 'none';
+    setVal('f-app-leave-start', '');
+    setVal('f-app-leave-end', '');
+    setVal('f-app-leave-days', '');
+
     document.getElementById('f-app-date').value = today;
     document.getElementById('f-app-status').value = 'draft';
     document.getElementById('f-app-text').value = getApplicationText(tid, emp, today);
+    
     const editor = document.getElementById('app-editor');
     editor.style.display = 'block';
     editor.dataset.templateId = tid;
@@ -998,14 +1024,51 @@ function initApplicationsUI() {
     const emp = getCurrentModalEmployee(); if (!emp) return;
     if (!emp.applications) emp.applications = [];
     const editor = document.getElementById('app-editor');
+    
+    const isLeave = editor.dataset.templateId && editor.dataset.templateId.startsWith('leave_');
+    const newStatus = document.getElementById('f-app-status')?.value || 'draft';
+    
+    // Собираем данные
     const payload = {
-      templateId: editor.dataset.templateId, templateName: editor.dataset.templateName,
+      templateId: editor.dataset.templateId, 
+      templateName: editor.dataset.templateName,
       date: document.getElementById('f-app-date')?.value,
-      status: document.getElementById('f-app-status')?.value || 'draft',
+      status: newStatus,
       text: document.getElementById('f-app-text')?.value || '',
       signedFileName: editor.dataset.signedFileName || null,
-      signedFileData: editor.dataset.signedFileData || null
+      signedFileData: editor.dataset.signedFileData || null,
+      leaveStart: isLeave ? (document.getElementById('f-app-leave-start')?.value || null) : null,
+      leaveEnd: isLeave ? (document.getElementById('f-app-leave-end')?.value || null) : null,
+      leaveDays: isLeave ? (parseInt(document.getElementById('f-app-leave-days')?.value) || 0) : 0
     };
+
+    // Находим старую заявку (если редактируем)
+    let oldStatus = 'draft';
+    let oldDays = 0;
+    if (editingAppId) {
+      const oldApp = emp.applications.find(a => a.id === editingAppId);
+      if (oldApp) {
+        oldStatus = oldApp.status;
+        oldDays = oldApp.leaveDays || 0;
+      }
+    }
+
+    // МАГИЯ БАЛАНСА: Считаем разницу
+    let balanceDiff = 0;
+    if (oldStatus === 'approved' && newStatus === 'approved') {
+      balanceDiff = payload.leaveDays - oldDays; // изменили дни в уже одобренной
+    } else if (oldStatus !== 'approved' && newStatus === 'approved') {
+      balanceDiff = payload.leaveDays; // одобрили новую
+    } else if (oldStatus === 'approved' && newStatus !== 'approved') {
+      balanceDiff = -oldDays; // отменили одобренную
+    }
+
+    // Обновляем баланс сотрудника
+    if (balanceDiff !== 0 && emp.leaveBalance) {
+      emp.leaveBalance.used = Math.max(0, (emp.leaveBalance.used || 0) + balanceDiff);
+    }
+
+    // Обновляем массив заявок
     if (editingAppId) {
       const idx = emp.applications.findIndex(a => a.id === editingAppId);
       if (idx >= 0) emp.applications[idx] = { ...emp.applications[idx], ...payload };
@@ -1013,24 +1076,31 @@ function initApplicationsUI() {
       payload.id = 'app-' + emp.id + '-' + Date.now();
       emp.applications.unshift(payload);
     }
-    // Save to Supabase
+
+    // Сохраняем в базу (и заявку, и обновленный баланс)
     if (USE_SUPABASE && typeof HRApi !== 'undefined') {
       try {
         await HRApi.saveEmployee(emp);
         const { employees: emps } = await HRApi.loadAll();
         const fresh = emps.find(e => e.id === emp.id);
-        if (fresh) { emp.applications = fresh.applications; }
+        if (fresh) { 
+          emp.applications = fresh.applications; 
+          emp.leaveBalance = fresh.leaveBalance; 
+        }
       } catch (err) {
         console.error(err); showToast('Помилка збереження заяви', 'error'); return;
       }
     }
     renderEmployeeApplications(emp);
     renderApplicationsJournal();
+    initLeavesView(); // Обновляем вкладку с балансом
+    
     const appEd = document.getElementById('app-editor'); if (appEd) appEd.style.display = 'none';
     editingAppId = null;
     saveToStorage();
-    showToast('Заяву збережено');
+    showToast(balanceDiff < 0 ? 'Заяву скасовано, дні повернено' : 'Заяву збережено');
   });
+  
   document.getElementById('btn-print-app')?.addEventListener('click', () => {
     const text = document.getElementById('f-app-text')?.value || '';
     if (!text.trim()) { showToast('Немає тексту', 'error'); return; }
@@ -1040,6 +1110,7 @@ function initApplicationsUI() {
       <body>${text.replace(/</g,'&lt;')}</body></html>`);
     w.document.close(); w.focus(); setTimeout(() => w.print(), 300);
   });
+  
   document.getElementById('f-app-file')?.addEventListener('change', (e) => {
     const file = e.target.files?.[0]; if (!file) return;
     const reader = new FileReader();
@@ -1084,7 +1155,7 @@ function renderEmployeeApplications(emp) {
   list.forEach(app => {
     const tr = document.createElement('tr');
     tr.innerHTML = `<td>${app.date ? formatDate(app.date) : '—'}</td>
-      <td>${app.templateName || app.templateId}</td>
+      <td>${app.templateName || app.templateId} ${app.leaveDays ? `<span class="tag tag-gray">${app.leaveDays} дн.</span>` : ''}</td>
       <td><span class="tag ${statusClass[app.status] || 'tag-gray'}">${statusMap[app.status] || app.status}</span></td>
       <td>${app.signedFileName ? `<span class="tag tag-blue">${app.signedFileName}</span>` : '—'}</td>
       <td><button class="btn-icon" data-app-id="${app.id}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button></td>`;
@@ -1101,6 +1172,21 @@ function openApplicationForEdit(emp, app) {
   editor.dataset.templateName = app.templateName;
   editor.dataset.signedFileName = app.signedFileName || '';
   editor.dataset.signedFileData = app.signedFileData || '';
+  
+  const isLeave = app.templateId && app.templateId.startsWith('leave_');
+  const leaveBlock = document.getElementById('leave-details-block');
+  if (leaveBlock) leaveBlock.style.display = isLeave ? 'block' : 'none';
+  
+  if (isLeave) {
+    setVal('f-app-leave-start', app.leaveStart || '');
+    setVal('f-app-leave-end', app.leaveEnd || '');
+    setVal('f-app-leave-days', app.leaveDays || (app.leaveStart && app.leaveEnd ? calculateLeaveDays(app.leaveStart, app.leaveEnd) : ''));
+  } else {
+    setVal('f-app-leave-start', '');
+    setVal('f-app-leave-end', '');
+    setVal('f-app-leave-days', '');
+  }
+
   document.getElementById('f-app-date').value = app.date || '';
   document.getElementById('f-app-status').value = app.status || 'draft';
   document.getElementById('f-app-text').value = app.text || getApplicationText(app.templateId, emp, app.date);
@@ -1212,7 +1298,7 @@ function renderApplicationsJournal() {
           <div class="emp-name">${app.empName}</div>
           <div class="emp-meta">Таб. № ${app.personnelNumber}</div>
         </td>
-        <td>${app.templateName || app.templateId}</td>
+        <td>${app.templateName || app.templateId} ${app.leaveDays ? `<span class="tag tag-gray">${app.leaveDays} дн.</span>` : ''}</td>
         <td><span class="tag ${statusClass[app.status] || 'tag-gray'}">${statusMap[app.status] || app.status}</span></td>
         <td>${app.signedFileName ? `<span class="tag tag-blue">${app.signedFileName}</span>` : '—'}</td>
         <td>

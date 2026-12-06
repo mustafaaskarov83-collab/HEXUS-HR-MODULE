@@ -622,6 +622,26 @@
                 </select>
               </div>
             </div>
+
+            <!-- БЛОК ДЛЯ ОТПУСКОВ (СКРЫТ ПО УМОЛЧАНИЮ) -->
+            <div id="leave-details-block" style="display:none; margin-bottom:12px; padding:12px; background:#eff6ff; border-radius:8px; border:1px solid #bfdbfe;">
+              <div class="form-grid">
+                <div class="form-group">
+                  <label>Дата початку відпустки *</label>
+                  <input type="date" id="f-app-leave-start">
+                </div>
+                <div class="form-group">
+                  <label>Дата закінчення відпустки *</label>
+                  <input type="date" id="f-app-leave-end">
+                </div>
+                <div class="form-group">
+                  <label>Кількість днів (авто)</label>
+                  <input type="number" id="f-app-leave-days" readonly style="background:#e2e8f0; font-weight:bold;">
+                </div>
+              </div>
+            </div>
+            <!-- /БЛОК ДЛЯ ОТПУСКОВ -->
+
             <label style="font-size:12.5px;font-weight:550;display:block;margin-bottom:6px">Текст заяви</label>
             <textarea id="f-app-text" rows="10" style="width:100%;padding:12px;border:1px solid var(--border);border-radius:8px;font-size:13px;font-family:inherit;line-height:1.5;resize:vertical"></textarea>
             <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">

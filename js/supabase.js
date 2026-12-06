@@ -3,7 +3,6 @@
 // =====================================================
 
 // ⚠️ ЗАМЕНИ НА СВОИ ЗНАЧЕНИЯ:
-// Supabase → Project Settings → API → Project URL / anon public key
 const SUPABASE_URL = 'https://aqifyvuqjaqhnptzjzmx.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_TOAr6JsoH5gz7XLsKNGL-Q_PTp657Su';
 
@@ -121,7 +120,11 @@ function dbToApplication(r) {
     status: r.status || 'draft',
     text: r.body || '',
     signedFileName: r.signed_file_name || null,
-    signedFileData: null
+    signedFileData: null,
+    // Новые поля для отпуска
+    leaveStart: r.leave_start || '',
+    leaveEnd: r.leave_end || '',
+    leaveDays: r.leave_days || 0
   };
 }
 
@@ -132,7 +135,11 @@ function applicationToDb(a) {
     date: a.date || null,
     status: a.status || 'draft',
     body: a.text || null,
-    signed_file_name: a.signedFileName || null
+    signed_file_name: a.signedFileName || null,
+    // Новые поля для отпуска
+    leave_start: a.leaveStart || null,
+    leave_end: a.leaveEnd || null,
+    leave_days: a.leaveDays || 0
   };
 }
 
@@ -348,7 +355,10 @@ const HRApi = {
           status: 'draft',
           text: null,
           signedFileName: null,
-          signedFileData: null
+          signedFileData: null,
+          leaveStart: null, // Новые поля
+          leaveEnd: null,
+          leaveDays: 0
         }],
         contract: {
           number: typeof nextContractNumber === 'function' ? nextContractNumber() : '',
