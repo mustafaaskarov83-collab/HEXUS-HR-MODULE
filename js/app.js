@@ -843,7 +843,7 @@ function initImport() {
     btnConfirm.textContent = 'Імпорт…';
     try {
       if (USE_SUPABASE && typeof HRApi !== 'undefined') {
-        const added = await HRApi.bulkImport(pendingImport);
+        const result = await HRApi.bulkImport(pendingImport);
         const { employees: emps, orders: ords } = await HRApi.loadAll();
         employees.length = 0; employees.push(...emps);
         orders.length = 0; orders.push(...ords);
@@ -852,16 +852,38 @@ function initImport() {
         initMilitaryTable(); initLeavesView(); initPayrollView(); initReportsView();
         renderContractsJournal(); renderOrdersJournal(); renderApplicationsJournal(); updateStats();
         close();
-        showToast(`Імпортовано: ${added}`);
+        showToast('Додано: ' + result.added + '; пропущено: ' + result.skipped + '; помилок: ' + result.failed + '; наказів: ' + result.ordersAdded);
       } else {
         let maxId = employees.reduce((m, e) => Math.max(m, Number(e.id) || 0), 0);
         let added = 0;
         pendingImport.forEach(row => {
-          if (employees.some(e => String(e.personnelNumber) === String(row.personnelNumber))) return;
+          const duplicate = employees.some(e =>
+            (row.personnelNumber && String(e.personnelNumber || '') === String(row.personnelNumber)) ||
+            (!row.personnelNumber && row.taxId && String(e.taxId || '') === String(row.taxId))
+          );
+          if (duplicate) return;
           maxId += 1;
+          const emp = {
+            ...row, id: maxId,
+            fullName: [row.lastName, row.firstName, row.middleName].filter(Boolean).join(' '),
+            leaveBalance: { annual: 24, additional: 0, used: 0 },
+            applications: [],
+            contract: { number: '', date: row.hireDate || '', status: 'draft', kind: 'indefinite', text: null, signedFileName: null, signedFilePath: null }
+          };
+          employees.push(emp);
+          if (row.orderNumber || row.orderDate) {
+            orders.push({
+              id: 'ord-' + emp.id, number: row.orderNumber || nextOrderNumber(),
+              date: row.orderDate || row.hireDate || '', type: 'hire',
+              typeLabel: 'Про прийняття на роботу', employeeId: emp.id,
+              employeeName: emp.fullName, position: emp.position || '',
+              department: emp.department || '', status: 'active'
+            });
+          }
           added++;
         });
-        saveToStorage(); close(); showToast(`Імпортовано: ${added}`);
+        saveToStorage(); renderEmployeesTable(employees); initMilitaryTable(); initLeavesView(); updateStats();
+        close(); showToast('Імпортовано: ' + added);
       }
     } catch (err) {
       console.error(err);
@@ -883,97 +905,156 @@ function handleImportFile(file) {
   reader.onload = (e) => {
     try {
       const data = new Uint8Array(e.target.result);
-      const workbook = XLSX.read(data, { type: 'array', cellDates: true, cellText: true });
+      // Keep Excel serials as numbers. Convert only actual date columns below.
+      const workbook = XLSX.read(data, { type: 'array', cellDates: false, cellText: false });
       const sheetName = workbook.SheetNames.find(n => /співробітник/i.test(n)) || workbook.SheetNames[0];
-      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '', raw: false });
+      const rows = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { defval: '', raw: true });
       if (!rows.length) { showToast('Файл порожній', 'error'); return; }
-      const mapped = []; const errors = [];
+
+      const mapped = [];
+      const errors = [];
       const normKey = (k) => String(k || '').replace(/\s+/g, ' ').trim().toLowerCase();
+      const textValue = (value) => {
+        if (value === null || value === undefined) return '';
+        if (typeof value === 'number' && Number.isFinite(value)) return String(value).replace(/\.0$/, '');
+        return String(value).trim();
+      };
+      const identifier = (value, padLength = 0) => {
+        let result = textValue(value).replace(/\.0$/, '');
+        if (padLength && /^\d+$/.test(result) && result.length < padLength) result = result.padStart(padLength, '0');
+        return result;
+      };
+      const excelDate = (value) => {
+        if (value === null || value === undefined || value === '') return '';
+        if (value instanceof Date && !isNaN(value.getTime())) return value.toISOString().slice(0, 10);
+        const str = String(value).trim();
+        if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0, 10);
+        const match = str.match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})$/);
+        if (match) return match[3] + '-' + match[2].padStart(2, '0') + '-' + match[1].padStart(2, '0');
+        const serial = Number(str);
+        if (Number.isFinite(serial) && serial > 20000 && serial < 80000) {
+          const date = new Date(Date.UTC(1899, 11, 30) + Math.round(serial) * 86400000);
+          if (!isNaN(date.getTime())) return date.toISOString().slice(0, 10);
+        }
+        return str;
+      };
+      const yesNo = (value) => ['так', 'так.', 'yes', 'true', '1', 'y'].includes(normKey(value));
+
       rows.forEach((raw, idx) => {
-        const r = {}; Object.keys(raw).forEach(k => { r[normKey(k)] = raw[k]; });
-        const get = (...keys) => {
-          for (const k of keys) { const nk = normKey(k); if (r[nk] !== undefined && String(r[nk]).trim() !== '') return String(r[nk]).trim(); }
-          for (const rk of Object.keys(r)) { for (const k of keys) {
-            const nk = normKey(k); if (nk.length < 5) continue;
-            if (rk.includes(nk) || nk.includes(rk)) { const v = r[rk]; if (v !== undefined && String(v).trim() !== '') return String(v).trim(); }
-          }}
+        const record = {};
+        Object.keys(raw).forEach(key => { record[normKey(key)] = raw[key]; });
+        const get = (...aliases) => {
+          for (const alias of aliases) {
+            const key = normKey(alias);
+            if (Object.prototype.hasOwnProperty.call(record, key) && textValue(record[key]) !== '') return record[key];
+          }
+          for (const alias of aliases) {
+            const key = normKey(alias);
+            if (key.length < 5) continue;
+            const found = Object.keys(record).find(candidate => candidate.startsWith(key) && textValue(record[candidate]) !== '');
+            if (found) return record[found];
+          }
           return '';
         };
-        const excelDate = (val) => {
-          if (val === null || val === undefined || val === '') return '';
-          if (val instanceof Date && !isNaN(val.getTime())) return val.toISOString().slice(0, 10);
-          val = String(val).trim();
-          if (/^\d{4}-\d{2}-\d{2}/.test(val)) return val.slice(0, 10);
-          const m = val.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})/);
-          if (m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
-          const n = Number(val);
-          if (!isNaN(n) && n > 20000 && n < 60000) { const d = new Date(Math.round((n - 25569) * 86400 * 1000)); if (!isNaN(d.getTime())) return d.toISOString().slice(0, 10); }
-          const d2 = new Date(val); if (!isNaN(d2.getTime()) && d2.getFullYear() > 1950) return d2.toISOString().slice(0, 10);
-          return val;
-        };
-        const lastName = get('Прізвище', 'lastname');
-        const firstName = get("Ім'я", 'Імя', 'Имя', 'firstname');
-        const personnelNumber = get('Табельний номер', 'табельний', 'personnel');
-        if (!lastName || !firstName) { errors.push(`Рядок ${idx + 2}: немає Прізвища або Ім'я`); return; }
-        const genderRaw = get('Стать', 'gender').toLowerCase();
-        const gender = (genderRaw.startsWith('ж') || genderRaw === 'female' || genderRaw === 'f') ? 'female' : 'male';
-        const isVpl = yesNo(get('ВПЛ', 'впл'));
-        const isRegistered = yesNo(get('На військовому обліку'));
-        const isReserved = yesNo(get('Заброньований'));
-        const isMobilized = yesNo(get('Мобілізований'));
-        const status = isMobilized ? 'mobilized' : 'active';
-        let passportNumber = get('Номер Паспорта', 'Номер паспорта');
-        passportNumber = passportNumber.replace(/ 00:00:00$/, '');
+
+        const lastName = textValue(get('Прізвище', 'lastname'));
+        const firstName = textValue(get("Ім'я", 'Імя', 'Имя', 'firstname'));
+        if (!lastName || !firstName) {
+          if (Object.values(raw).some(value => textValue(value) !== '')) errors.push('Рядок ' + (idx + 2) + ': немає Прізвища або Ім\\'я');
+          return;
+        }
+
+        const personnelNumber = identifier(get('Табельний номер', 'personnel number'));
+        const passportRaw = get('Номер Паспорта', 'Номер паспорта');
+        // Passport cells in this workbook were sometimes date-formatted by Excel.
+        const passportNumber = identifier(passportRaw, typeof passportRaw === 'number' ? 6 : 0);
+        const genderRaw = normKey(get('Стать', 'gender'));
+        const isVpl = yesNo(get('ВПЛ (так/ні)', 'ВПЛ'));
+        const isRegistered = yesNo(get('На військовому обліку (так/ні)', 'На військовому обліку'));
+        const isReserved = yesNo(get('Заброньований (так/ні)', 'Заброньований'));
+        const isMobilized = yesNo(get('Мобілізований (так/ні)', 'Мобілізований'));
+        const salaryRaw = textValue(get('Оклад')).replace(/\s/g, '').replace(',', '.');
+        const salary = Number.parseFloat(salaryRaw);
+
         mapped.push({
-          personnelNumber: String(personnelNumber).replace(/\.0$/, ''),
-          lastName, firstName,
-          middleName: get('По батькові', 'по батькові', 'отчество'),
+          personnelNumber: personnelNumber,
+          lastName: lastName,
+          firstName: firstName,
+          middleName: textValue(get('По батькові')),
           birthDate: excelDate(get('Дата народження')),
-          gender, disability: get('Група Інвалідності', 'Група інвалідності'),
-          passportSeries: get('Серія Паспорта', 'Серія паспорта'),
-          passportNumber,
+          gender: (genderRaw.startsWith('ж') || genderRaw === 'female' || genderRaw === 'f') ? 'female' : 'male',
+          disability: textValue(get('Група Інвалідності')),
+          passportSeries: identifier(get('Серія Паспорта')),
+          passportNumber: passportNumber,
           passportDate: excelDate(get('Дата видачі')),
-          passportIssuedBy: get('Ким виданий'),
-          addressReg: get('Адреса реєстрації'),
-          isVpl,
-          addressActual: get('Фактична адреса'),
-          taxId: get('ІПН', 'інн', 'tax'),
-          phone: get('Телефон', 'телефон', 'phone'),
-          email: get('Email', 'email', 'e-mail'),
-          orderNumber: get('№  наказу', '№ наказу', 'номер наказу'),
-          orderDate: excelDate(get('дата наказу')),
-          hireDate: excelDate(get('Дата виходу на роботу', 'дата виходу')),
-          position: get('Посада'), department: get('Відділ'), departmentCode: get('Код відділу'),
-          project: get('Проект', 'Проєкт'), region: get('Регіон'), city: get('Місто'),
-          contractType: get('Тип договору') || 'indefinite',
-          salary: parseFloat(String(get('Оклад')).replace(/\s/g, '').replace(',', '.')) || 0,
-          status,
+          passportIssuedBy: textValue(get('Ким виданий')),
+          addressReg: textValue(get('Адреса реєстрації')),
+          isVpl: isVpl,
+          addressActual: textValue(get('Фактична адреса (ВПЛ)', 'Фактична адреса')),
+          taxId: identifier(get('ІПН')),
+          phone: textValue(get('Телефон')),
+          email: textValue(get('Email')),
+          orderNumber: textValue(get('№  наказу', '№ наказу', 'Номер наказу')),
+          orderDate: excelDate(get('від', 'дата наказу')),
+          hireDate: excelDate(get('Дата виходу на роботу')),
+          position: textValue(get('Посада')),
+          department: textValue(get('Відділ')),
+          departmentCode: textValue(get('Код відділу')),
+          project: textValue(get('Проект', 'Проєкт')),
+          region: textValue(get('Регіон')),
+          city: textValue(get('Місто')),
+          contractType: textValue(get('Тип договору')) || 'indefinite',
+          salary: Number.isFinite(salary) ? salary : 0,
+          status: isMobilized ? 'mobilized' : 'active',
           military: {
-            isRegistered, tcc: get('ТЦК'), vusCode: get('ВУС код'), vusName: get('ВУС назва'),
-            fitness: get('Категорія придатності', 'категорія').toUpperCase().replace(/[^A-EА-Е]/g, '').slice(0, 1) || '',
-            rank: get('Звання'), isReserved, reservationDoc: get('Номер бронювання'),
-            isMobilized, mobilizationDate: excelDate(get('Дата мобілізації')) || null
+            isRegistered: isRegistered,
+            tcc: textValue(get('ТЦК')),
+            vusCode: identifier(get('ВУС код')),
+            vusName: textValue(get('ВУС назва')),
+            fitness: textValue(get('Категорія придатності (A/B/C/D/E)', 'Категорія придатності')).toUpperCase().replace(/[^A-EА-Е]/g, '').slice(0, 1),
+            rank: textValue(get('Звання')),
+            isReserved: isReserved,
+            reservationDoc: textValue(get('Номер бронювання')),
+            isMobilized: isMobilized,
+            mobilizationDate: excelDate(get('Дата мобілізації')) || null
           }
         });
       });
-      pendingImport = mapped;
+
+      const seen = new Set();
+      const unique = [];
+      mapped.forEach(row => {
+        const key = row.personnelNumber ? 'p:' + row.personnelNumber : (row.taxId ? 't:' + row.taxId : '');
+        if (key && seen.has(key)) { errors.push('Дублікат у файлі: ' + (row.personnelNumber || row.taxId)); return; }
+        if (key) seen.add(key);
+        unique.push(row);
+      });
+      pendingImport = unique;
+
       const tbody = document.getElementById('import-preview-tbody');
       tbody.innerHTML = '';
-      mapped.slice(0, 50).forEach(row => {
+      unique.slice(0, 50).forEach(row => {
         const tr = document.createElement('tr');
-        tr.innerHTML = `<td>${row.personnelNumber || '<em>авто</em>'}</td><td>${[row.lastName, row.firstName, row.middleName].filter(Boolean).join(' ')}</td><td>${row.position || '—'}</td><td>${row.department || '—'}</td><td>${row.status}</td>`;
+        const cells = [row.personnelNumber || 'авто', [row.lastName, row.firstName, row.middleName].filter(Boolean).join(' '), row.position || '—', row.department || '—', row.status];
+        cells.forEach(value => {
+          const td = document.createElement('td');
+          td.textContent = value;
+          tr.appendChild(td);
+        });
         tbody.appendChild(tr);
       });
-      document.getElementById('import-count').textContent = mapped.length > 50 ? `Показано 50 з ${mapped.length}` : `Знайдено: ${mapped.length}`;
-      document.getElementById('import-errors').textContent = errors.slice(0, 8).join('; ');
+      document.getElementById('import-count').textContent = unique.length > 50 ? 'Показано 50 з ' + unique.length : 'До імпорту: ' + unique.length;
+      document.getElementById('import-errors').textContent = errors.slice(0, 12).join('; ');
       document.getElementById('import-preview').style.display = 'block';
-      document.getElementById('import-confirm').disabled = mapped.length === 0;
-      if (mapped.length) showToast(`Зчитано: ${mapped.length}`);
-      if (errors.length) showToast(`Попереджень: ${errors.length}`, 'error');
+      document.getElementById('import-confirm').disabled = unique.length === 0;
+      if (unique.length) showToast('Підготовлено: ' + unique.length);
+      if (errors.length) showToast('Пропущено рядків/попереджень: ' + errors.length, 'error');
     } catch (err) {
-      console.error(err); showToast('Помилка читання файлу', 'error');
+      console.error(err);
+      showToast('Помилка читання файлу: ' + (err.message || err), 'error');
     }
   };
+  reader.onerror = () => showToast('Не вдалося прочитати файл', 'error');
   reader.readAsArrayBuffer(file);
 }
 
