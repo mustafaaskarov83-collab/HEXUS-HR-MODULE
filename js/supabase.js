@@ -408,9 +408,9 @@ const HRApi = {
 
     const { data: existingOrders, error: ordersError } = await supabaseClient
       .from('hr_orders')
-      .select('number');
+      .select('number, employee_id');
     if (ordersError) throw ordersError;
-    const orderNumbers = new Set((existingOrders || []).map(r => String(r.number || '').trim().toLowerCase()).filter(Boolean));
+    const orderKeys = new Set((existingOrders || []).map(r => String(r.number || '').trim().toLowerCase() + '#' + String(r.employee_id || '')).filter(Boolean));
 
     for (const row of rows) {
       const personnelNumber = String(row.personnelNumber || '').trim();
@@ -424,7 +424,8 @@ const HRApi = {
         // A previous partial import may have saved the employee but not its order.
         const existingOrderNumber = String(row.orderNumber || existingEmployee.order_number || '').trim();
         const existingOrderDate = row.orderDate || existingEmployee.order_date || '';
-        if ((existingOrderNumber || existingOrderDate) && (!existingOrderNumber || !orderNumbers.has(existingOrderNumber.toLowerCase()))) {
+        const orderKey = existingOrderNumber.toLowerCase() + '#' + String(existingEmployee.id);
+        if ((existingOrderNumber || existingOrderDate) && !orderKeys.has(orderKey)) {
           try {
             const generatedNumber = existingOrderNumber || nextOrderNumber();
             await this.saveOrder({
@@ -439,7 +440,7 @@ const HRApi = {
               status: 'active'
             });
             result.ordersAdded++;
-            orderNumbers.add(generatedNumber.toLowerCase());
+            orderKeys.add(generatedNumber.toLowerCase() + '#' + String(existingEmployee.id));
           } catch (orderError) {
             result.failed++;
             result.errors.push('Наказ для ' + (personnelNumber || taxId) + ': ' + (orderError.message || orderError));
@@ -518,7 +519,8 @@ const HRApi = {
         if (taxId) existingTaxIds.add(taxId);
 
         const orderNumber = importedOrderNumber;
-        if ((orderNumber || row.orderDate) && (!orderNumber || !orderNumbers.has(orderNumber.toLowerCase()))) {
+        const orderKey = orderNumber.toLowerCase() + '#' + String(emp.id);
+        if ((orderNumber || row.orderDate) && !orderKeys.has(orderKey)) {
           await this.saveOrder({
             number: orderNumber,
             date: row.orderDate || row.hireDate || '',
@@ -531,7 +533,7 @@ const HRApi = {
             status: 'active'
           });
           result.ordersAdded++;
-          if (orderNumber) orderNumbers.add(orderNumber.toLowerCase());
+          orderKeys.add(orderNumber.toLowerCase() + '#' + String(emp.id));
         }
       } catch (error) {
         result.failed++;
